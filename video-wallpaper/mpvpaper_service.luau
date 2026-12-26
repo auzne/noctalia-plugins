@@ -25,8 +25,13 @@ local assignments = {}       -- connector -> current video path ("*" for all out
 local lastAssignments = {}   -- connector -> last applied video path (feeds IPC "reapply")
 local launchedAsSystemd = {} -- connector -> boolean
 local lastPresent = {}       -- connector -> true (monitors seen last tick)
-local isPaused = {}          -- connector -> true (paused monitors)
-local pausedAtMs = {}        -- connector -> timestamp when frozen (to preserve countdown)
+local isPaused = {}          -- connector -> true (manually paused monitors)
+local autoPaused = {}        -- connector -> true (workspace-aware auto-paused monitors)
+local appliedAutoPause = {}  -- connector -> last pause state applied to running mpvpaper
+local autoPauseInFlight = {} -- connector -> true while an auto-pause IPC command is in flight
+local autoPauseSeq = {}      -- connector -> monotonic generation invalidated on start/kill
+local autoFrozen = {}        -- connector -> true when auto-paused via SIGSTOP/cgroup fallback
+local pausedAtMs = {}        -- connector -> timestamp when effectively paused (preserves countdown)
 local connectorState = {}    -- connector -> { history, historyPos, shuffleBag, lastSwitchMs }
 local switchSeq = {}         -- connector -> monotonic counter for in-flight IPC switches
 
@@ -34,11 +39,42 @@ local available = false
 local mpvpaperSupportsAutoMode = false
 local python3Available = nil
 local socatAvailable = nil
+local ffmpegAvailable = nil
+
+local THUMB_PREWARM_CONCURRENT = 2
+local thumbPrewarmQueue = {}
+local thumbPrewarmPending = {}
+local thumbPrewarmQueued = {}
+local thumbPrewarmActive = 0
+local thumbPrewarmNonce = 0
+local thumbPrewarmCompletedSincePublish = 0
+local thumbCacheRevision = 0
+
+local compositorName = "unknown"
+local compositorSubId = nil
+local compositorAutoPauseActive = false
+
+-- Niri compositor state (active workspace + windows per output)
+local niriWorkspaces = {}     -- workspaceId -> { id, output, is_active, is_focused, active_window_id }
+local niriWindows = {}        -- windowId -> window table
+local niriFocusSeq = 0
+local niriLastFocusedSeq = {} -- windowId -> monotonic focus sequence
+
+-- Hyprland compositor state (active workspace + clients per output)
+local hyprActiveWorkspaces = {}  -- outputName -> workspaceId
+local hyprSpecialWorkspaces = {} -- outputName -> workspaceId (non-zero when open)
+local hyprClients = {}           -- array of client tables from `hyprctl -j clients`
+local hyprRefreshInFlight = false
+local hyprRefreshPending = false
 
 local slideshowIntervalSeconds = 0 -- 0 disables auto-advance
 local slideshowMode = "sequence"   -- "sequence" | "shuffle"
 local configRevision = 0
 local lastMpvConfigSignature = ""
+
+local desiredAutoPause
+local syncAutoPauseFor
+local reconcileAutoPause
 
 local PY_IPC_SCRIPT = [[
 import json, socket, sys
@@ -120,11 +156,37 @@ local function normalizeInterval(seconds)
   return math.floor(n)
 end
 
+local function normalizedAutoPauseMode()
+  local mode = cfg("auto_pause")
+  if mode == true then return "full" end
+  if mode == false then return "off" end
+  if type(mode) == "string" then return mode end
+  return "off"
+end
+
+local function autoPauseFlag()
+  -- When workspace-aware compositor auto-pause is active, do not pass
+  -- mpvpaper's --auto-pause / --auto-mode flags because foreign-toplevel
+  -- detection ignores workspaces and pauses when a window is maximized or
+  -- fullscreen on another workspace.
+  if compositorAutoPauseActive then return "" end
+
+  local mode = normalizedAutoPauseMode()
+  if mode == "off" then return "" end
+
+  if mpvpaperSupportsAutoMode then
+    if mode == "max" then return "--auto-pause --auto-mode MAX" end
+    if mode == "full" then return "--auto-pause --auto-mode FULL" end
+  end
+
+  return "--auto-pause"
+end
+
 local function mpvConfigSignature()
   local parts = {
     tostring(cfg("mute")),
     tostring(cfg("hardware_decode")),
-    tostring(cfg("auto_pause")),
+    autoPauseFlag(),
     tostring(cfg("mpv_options")),
     tostring(cfg("run_as_systemd")),
     tostring(cfg("cpu_quota")),
@@ -377,11 +439,12 @@ end
 -- ── COMMAND BUILDERS ───────────────────────────────────────────────────────
 -- ==============================================================================
 
-local function mpvOptions(connector)
+local function mpvOptions(connector, startPaused)
   local parts = { "loop-file=inf", "panscan=1.0" }
   if cfg("mute") then table.insert(parts, "no-audio") end
   table.insert(parts, "hwdec=" .. (cfg("hardware_decode") and "auto" or "no"))
   table.insert(parts, "input-ipc-server=" .. ipcSocketPath(connector))
+  if startPaused then table.insert(parts, "pause=yes") end
 
   local extra = cfg("mpv_options")
   if type(extra) == "string" and extra ~= "" then table.insert(parts, extra) end
@@ -395,26 +458,6 @@ local function probeAutoModeSupport(callback)
       and result.stdout:find("--auto%-mode") ~= nil
     if callback then callback() end
   end)
-end
-
-local function normalizedAutoPauseMode()
-  local mode = cfg("auto_pause")
-  if mode == true then return "full" end
-  if mode == false then return "off" end
-  if type(mode) == "string" then return mode end
-  return "off"
-end
-
-local function autoPauseFlag()
-  local mode = normalizedAutoPauseMode()
-  if mode == "off" then return "" end
-
-  if mpvpaperSupportsAutoMode then
-    if mode == "max" then return "--auto-pause --auto-mode MAX" end
-    if mode == "full" then return "--auto-pause --auto-mode FULL" end
-  end
-
-  return "--auto-pause"
 end
 
 local function mpvpaperFlags()
@@ -449,6 +492,11 @@ local function checkIpcTransport()
   if not python3Available and socatAvailable == nil then
     socatAvailable = noctalia.commandExists("socat")
   end
+end
+
+local function hasIpcTransport()
+  checkIpcTransport()
+  return python3Available == true or socatAvailable == true
 end
 
 local function sendMpvCommand(connector, commandArgs, callback)
@@ -540,28 +588,132 @@ local function updateStaticWallpaper(connector, videoPath)
   end)
 end
 
+local function hasFfmpeg()
+  if ffmpegAvailable == nil then
+    ffmpegAvailable = noctalia.commandExists("ffmpeg")
+  end
+  return ffmpegAvailable == true
+end
+
+local function publishThumbCacheProgress(force)
+  if thumbPrewarmCompletedSincePublish <= 0 then return end
+  if force or thumbPrewarmCompletedSincePublish >= 4 then
+    thumbPrewarmCompletedSincePublish = 0
+    thumbCacheRevision += 1
+    noctalia.state.set("thumbCacheRevision", thumbCacheRevision)
+  end
+end
+
+local function pumpThumbPrewarm()
+  while thumbPrewarmActive < THUMB_PREWARM_CONCURRENT and #thumbPrewarmQueue > 0 do
+    local path = table.remove(thumbPrewarmQueue, 1)
+    thumbPrewarmQueued[path] = nil
+    if not thumbPrewarmPending[path] then
+      local dest = videosLib.thumbPath(path)
+      if not noctalia.fileExists(dest) then
+        thumbPrewarmPending[path] = true
+        thumbPrewarmActive += 1
+        thumbPrewarmNonce += 1
+        local cmd = videosLib.thumbCommand(path, dest, hasFfmpeg(), "s" .. tostring(thumbPrewarmNonce), true)
+        noctalia.runAsync(cmd, function(result)
+          thumbPrewarmActive -= 1
+          thumbPrewarmPending[path] = nil
+          if result and noctalia.fileExists(dest) then
+            thumbPrewarmCompletedSincePublish += 1
+          end
+          pumpThumbPrewarm()
+          publishThumbCacheProgress(thumbPrewarmActive == 0 and #thumbPrewarmQueue == 0)
+        end, 25000)
+      end
+    end
+  end
+  if thumbPrewarmActive == 0 and #thumbPrewarmQueue == 0 then
+    publishThumbCacheProgress(true)
+  end
+end
+
+local function prewarmThumbnails()
+  noctalia.mkdirAll(videosLib.THUMB_DIR)
+  local cachedSet = videosLib.cachedThumbSet()
+  local catalog = videosLib.collectVideos()
+
+  for _, video in ipairs(catalog) do
+    local path = video.path
+    if not cachedSet[videosLib.thumbFileName(path)]
+      and not thumbPrewarmPending[path]
+      and not thumbPrewarmQueued[path] then
+      thumbPrewarmQueued[path] = true
+      table.insert(thumbPrewarmQueue, path)
+    end
+  end
+
+  pumpThumbPrewarm()
+end
+
 -- ==============================================================================
 -- ── PROCESS MANAGEMENT ─────────────────────────────────────────────────────
 -- ==============================================================================
+
+local function isEffectivelyPaused(connector)
+  return isPaused[connector] == true or autoPaused[connector] == true
+end
+
+local function updatePauseClock(connector)
+  if isEffectivelyPaused(connector) then
+    if pausedAtMs[connector] == nil then
+      pausedAtMs[connector] = noctalia.nowMs()
+    end
+  elseif pausedAtMs[connector] ~= nil then
+    local st = connectorState[connector]
+    if st then
+      st.lastSwitchMs += (noctalia.nowMs() - pausedAtMs[connector])
+    end
+    pausedAtMs[connector] = nil
+  end
+end
+
+local function freezeProcess(connector)
+  if launchedAsSystemd[connector] then
+    local unitName = unitNameFor(connector)
+    noctalia.runAsync("systemctl --user freeze " .. shellQuote(unitName))
+  else
+    noctalia.runAsync("pkill -STOP -f -- " .. pkillPattern(connector))
+  end
+end
+
+local function thawProcess(connector)
+  if launchedAsSystemd[connector] then
+    local unitName = unitNameFor(connector)
+    noctalia.runAsync("systemctl --user thaw " .. shellQuote(unitName))
+  else
+    noctalia.runAsync("pkill -CONT -f -- " .. pkillPattern(connector))
+  end
+end
 
 local function killMpvpaper(connector, callback, signal)
   local sig = (type(signal) == "number" and signal > 0) and signal or 15
   local killCmd
   local pattern = pkillPattern(connector)
+  local wasFrozen = isPaused[connector] == true or autoFrozen[connector] == true
   if launchedAsSystemd[connector] then
     local unitName = unitNameFor(connector)
-    if isPaused[connector] then
+    if wasFrozen then
       killCmd = "systemctl --user thaw " .. shellQuote(unitName) .. " ; systemctl --user stop " .. shellQuote(unitName)
     else
       killCmd = "systemctl --user stop " .. shellQuote(unitName)
     end
-  elseif isPaused[connector] then
+  elseif wasFrozen then
     killCmd = "pkill -CONT -f -- " .. pattern .. " ; pkill -" .. sig .. " -f -- " .. pattern
   else
     killCmd = "pkill -" .. sig .. " -f -- " .. pattern
   end
 
   isPaused[connector] = false
+  autoPaused[connector] = false
+  appliedAutoPause[connector] = nil
+  autoPauseInFlight[connector] = false
+  autoPauseSeq[connector] = (autoPauseSeq[connector] or 0) + 1
+  autoFrozen[connector] = false
   pausedAtMs[connector] = nil
 
   local function afterKill(result)
@@ -590,13 +742,29 @@ local function startMpvpaper(connector, path)
   end
 
   killMpvpaper(connector, function()
+    if assignments[connector] ~= path then return end
+
     launchedAsSystemd[connector] = cfg("run_as_systemd")
     persist()
+
+    local startAutoPaused = false
+    if compositorAutoPauseActive then
+      startAutoPaused = desiredAutoPause(connector)
+      autoPaused[connector] = startAutoPaused
+      updatePauseClock(connector)
+    end
+
+    local ipcAvailable = hasIpcTransport()
+    local startMpvPaused = startAutoPaused and ipcAvailable
+    appliedAutoPause[connector] = startMpvPaused
+    autoPauseInFlight[connector] = false
+    autoPauseSeq[connector] = (autoPauseSeq[connector] or 0) + 1
+    autoFrozen[connector] = false
 
     local flags = mpvpaperFlags()
     local cmd = "mpvpaper "
     if flags ~= "" then cmd = cmd .. flags .. " " end
-    cmd = cmd .. "-o " .. shellQuote(mpvOptions(connector)) .. " " .. shellQuote(connector) .. " " .. shellQuote(path)
+    cmd = cmd .. "-o " .. shellQuote(mpvOptions(connector, startMpvPaused)) .. " " .. shellQuote(connector) .. " " .. shellQuote(path)
 
     local nice = cfg("nice")
     if type(nice) == "number" and nice ~= 0 then
@@ -615,6 +783,7 @@ local function startMpvpaper(connector, path)
     noctalia.runAsync("exec " .. cmd .. " >/dev/null 2>&1 &", function() end)
     noctalia.runAsync("sleep 0.8", function()
       forEachOutput(connector, function(name) noctalia.setWallpaperEnabled(name, false) end)
+      syncAutoPauseFor(connector)
     end)
   end)
 end
@@ -643,31 +812,20 @@ end
 local function freezeMpvpaper(connector)
   if isPaused[connector] then return end
   isPaused[connector] = true
-  pausedAtMs[connector] = noctalia.nowMs()
-  if launchedAsSystemd[connector] then
-    local unitName = unitNameFor(connector)
-    noctalia.runAsync("systemctl --user freeze " .. shellQuote(unitName))
-  else
-    noctalia.runAsync("pkill -STOP -f -- " .. pkillPattern(connector))
+  updatePauseClock(connector)
+  if not autoFrozen[connector] then
+    freezeProcess(connector)
   end
 end
 
 local function thawMpvpaper(connector)
   if not isPaused[connector] then return end
   isPaused[connector] = false
-  if pausedAtMs[connector] then
-    local st = connectorState[connector]
-    if st then
-      st.lastSwitchMs += (noctalia.nowMs() - pausedAtMs[connector])
-    end
-    pausedAtMs[connector] = nil
+  updatePauseClock(connector)
+  if not autoFrozen[connector] then
+    thawProcess(connector)
   end
-  if launchedAsSystemd[connector] then
-    local unitName = unitNameFor(connector)
-    noctalia.runAsync("systemctl --user thaw " .. shellQuote(unitName))
-  else
-    noctalia.runAsync("pkill -CONT -f -- " .. pkillPattern(connector))
-  end
+  syncAutoPauseFor(connector)
 end
 
 local function toggleMpvpaper(connector)
@@ -675,6 +833,558 @@ local function toggleMpvpaper(connector)
     thawMpvpaper(connector)
   else
     freezeMpvpaper(connector)
+  end
+end
+
+-- ==============================================================================
+-- ── WORKSPACE-AWARE AUTO-PAUSE (COMPOSITOR EVENTS) ─────────────────────────
+-- ==============================================================================
+
+local function outputLogicalSize(outputName)
+  for _, out in ipairs(noctalia.outputs() or {}) do
+    if out.name == outputName then
+      if type(out.pixelWidth) == "number" and out.pixelWidth > 0
+        and type(out.pixelHeight) == "number" and out.pixelHeight > 0
+        and type(out.scaleFactor) == "number" and out.scaleFactor > 0 then
+        return out.pixelWidth / out.scaleFactor, out.pixelHeight / out.scaleFactor
+      end
+      local w = tonumber(out.width) or 0
+      local h = tonumber(out.height) or 0
+      if w > 0 and h > 0 then
+        return w, h
+      end
+    end
+  end
+  return nil, nil
+end
+
+local function isNewerTimestamp(a, b)
+  if type(a) ~= "table" then return false end
+  if type(b) ~= "table" then return true end
+  local aSecs = tonumber(a.secs) or 0
+  local bSecs = tonumber(b.secs) or 0
+  if aSecs ~= bSecs then return aSecs > bSecs end
+  return (tonumber(a.nanos) or 0) > (tonumber(b.nanos) or 0)
+end
+
+local function isExplicitFullscreen(win)
+  if win.is_fullscreen == true then return true end
+  local sm = win.sizing_mode
+  return sm == 2 or sm == "Fullscreen" or sm == "fullscreen"
+end
+
+local function isExplicitMaximized(win)
+  local sm = win.sizing_mode
+  return sm == 1 or sm == "Maximized" or sm == "maximized"
+end
+
+local function niriWindowDimensions(win)
+  local layout = win.layout
+  if type(layout) ~= "table" then return 0, 0 end
+  local ts = layout.tile_size
+  local ws = layout.window_size
+  local tw = (type(ts) == "table" and tonumber(ts[1])) or 0
+  local th = (type(ts) == "table" and tonumber(ts[2])) or 0
+  local ww = (type(ws) == "table" and tonumber(ws[1])) or 0
+  local wh = (type(ws) == "table" and tonumber(ws[2])) or 0
+  return math.max(tw, ww), math.max(th, wh)
+end
+
+local function isNiriWindowFullscreen(win, outW, outH)
+  if win.is_fullscreen ~= nil then
+    return win.is_fullscreen == true
+  end
+  if win.sizing_mode ~= nil then
+    return isExplicitFullscreen(win)
+  end
+  if not outW or not outH then return false end
+  local w, h = niriWindowDimensions(win)
+  return w >= outW - 4 and h >= outH - 4
+end
+
+local function isNiriWindowMaximized(win, outW, outH)
+  if isExplicitFullscreen(win) or isExplicitMaximized(win) then
+    return true
+  end
+  if not outW or not outH then return false end
+  local w, h = niriWindowDimensions(win)
+  return w >= outW * 0.88 and h >= outH * 0.82
+end
+
+local function niriActiveColumnForWorkspace(activeWs)
+  local activeWin = activeWs.active_window_id and niriWindows[activeWs.active_window_id] or nil
+  if activeWin and activeWin.workspace_id == activeWs.id and not activeWin.is_floating then
+    local pos = type(activeWin.layout) == "table" and activeWin.layout.pos_in_scrolling_layout or nil
+    if type(pos) == "table" and type(pos[1]) == "number" then
+      return pos[1]
+    end
+  end
+
+  -- Active window is floating or nil: pick the most recently focused tiled column on this workspace.
+  local bestCol = nil
+  local bestSeq = -1
+  local bestTs = nil
+  for _, win in pairs(niriWindows) do
+    if win.workspace_id == activeWs.id and not win.is_floating then
+      local pos = type(win.layout) == "table" and win.layout.pos_in_scrolling_layout or nil
+      if type(pos) == "table" and type(pos[1]) == "number" then
+        local seq = niriLastFocusedSeq[win.id] or 0
+        if seq > bestSeq or (seq == bestSeq and isNewerTimestamp(win.focus_timestamp, bestTs)) then
+          bestSeq = seq
+          bestTs = win.focus_timestamp
+          bestCol = pos[1]
+        end
+      end
+    end
+  end
+  return bestCol
+end
+
+local function isNiriOutputCovered(outputName, mode)
+  local activeWs = nil
+  for _, ws in pairs(niriWorkspaces) do
+    if ws.output == outputName and ws.is_active then
+      activeWs = ws
+      break
+    end
+  end
+  if not activeWs then return false end
+
+  local outW, outH = outputLogicalSize(outputName)
+  local activeCol = niriActiveColumnForWorkspace(activeWs)
+  local activeColMaxW = 0
+  local activeColSumH = 0
+
+  for _, win in pairs(niriWindows) do
+    if win.workspace_id == activeWs.id then
+      local inViewport = false
+      if win.is_floating or activeCol == nil then
+        inViewport = true
+      else
+        local pos = type(win.layout) == "table" and win.layout.pos_in_scrolling_layout or nil
+        if type(pos) == "table" and pos[1] == activeCol then
+          inViewport = true
+        end
+      end
+
+      if inViewport then
+        if mode == "full" then
+          if isNiriWindowFullscreen(win, outW, outH) then
+            return true
+          end
+        elseif mode == "max" then
+          if isNiriWindowMaximized(win, outW, outH) then
+            return true
+          end
+          if not win.is_floating and outW and outH then
+            local w, h = niriWindowDimensions(win)
+            if w > activeColMaxW then activeColMaxW = w end
+            activeColSumH += h
+          end
+        end
+      end
+    end
+  end
+
+  -- Handle vertically stacked tiles inside a single full-width maximized column.
+  if mode == "max" and outW and outH then
+    if activeColMaxW >= outW * 0.88 and activeColSumH >= outH * 0.82 then
+      return true
+    end
+  end
+
+  return false
+end
+
+local function isHyprlandClientCovering(client, mode)
+  local fs = client.fullscreen
+  local isFull = fs == 2 or fs == 3 or (fs == true and client.fullscreenMode ~= 1)
+  if mode == "full" then
+    return isFull
+  end
+  if mode == "max" then
+    return isFull or fs == 1 or (fs == true and client.fullscreenMode == 1)
+  end
+  return false
+end
+
+local function isHyprlandOutputCovered(outputName, mode)
+  local activeWsId = hyprActiveWorkspaces[outputName]
+  local specialWsId = hyprSpecialWorkspaces[outputName]
+  if activeWsId == nil and (specialWsId == nil or specialWsId == 0) then
+    return false
+  end
+
+  for _, client in ipairs(hyprClients) do
+    if type(client) == "table" and client.mapped ~= false and client.hidden ~= true then
+      local wsId = type(client.workspace) == "table" and client.workspace.id or nil
+      if wsId ~= nil and (wsId == activeWsId or (specialWsId ~= nil and specialWsId ~= 0 and wsId == specialWsId)) then
+        if isHyprlandClientCovering(client, mode) then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+local function isOutputCovered(outputName, mode)
+  if compositorName == "niri" then
+    return isNiriOutputCovered(outputName, mode)
+  elseif compositorName == "hyprland" then
+    return isHyprlandOutputCovered(outputName, mode)
+  end
+  return false
+end
+
+desiredAutoPause = function(connector)
+  if not compositorAutoPauseActive then return false end
+  local mode = normalizedAutoPauseMode()
+  if mode ~= "full" and mode ~= "max" then return false end
+
+  if connector == "*" then
+    local outputs = noctalia.outputs() or {}
+    if #outputs == 0 then return false end
+    for _, output in ipairs(outputs) do
+      if not isOutputCovered(output.name, mode) then
+        return false
+      end
+    end
+    return true
+  end
+
+  return isOutputCovered(connector, mode)
+end
+
+syncAutoPauseFor = function(connector)
+  if not compositorAutoPauseActive then return end
+  if assignments[connector] == nil then return end
+  if isPaused[connector] then return end
+
+  local desired = autoPaused[connector] == true
+  if appliedAutoPause[connector] == desired then return end
+
+  if hasIpcTransport() then
+    if autoPauseInFlight[connector] then return end
+    local seq = autoPauseSeq[connector] or 0
+    autoPauseInFlight[connector] = true
+    sendMpvCommand(connector, { "set_property", "pause", desired }, function(ok)
+      if (autoPauseSeq[connector] or 0) ~= seq then return end
+      autoPauseInFlight[connector] = false
+      if assignments[connector] == nil then return end
+      if ok then
+        appliedAutoPause[connector] = desired
+        if not isPaused[connector] and (autoPaused[connector] == true) ~= appliedAutoPause[connector] then
+          syncAutoPauseFor(connector)
+        end
+      end
+    end)
+    return
+  end
+
+  -- Fallback when neither python3 nor socat is available: freeze/thaw process.
+  if desired then
+    if not autoFrozen[connector] then
+      autoFrozen[connector] = true
+      freezeProcess(connector)
+    end
+  else
+    if autoFrozen[connector] then
+      autoFrozen[connector] = false
+      thawProcess(connector)
+    end
+  end
+  appliedAutoPause[connector] = desired
+end
+
+reconcileAutoPause = function()
+  if not compositorAutoPauseActive then return end
+  for connector in pairs(assignments) do
+    local desired = desiredAutoPause(connector)
+    if (autoPaused[connector] == true) ~= desired then
+      autoPaused[connector] = desired
+      updatePauseClock(connector)
+    end
+    syncAutoPauseFor(connector)
+  end
+end
+
+local function handleNiriEvent(event, data)
+  if event == "reset" then
+    niriWorkspaces = {}
+    niriWindows = {}
+    niriLastFocusedSeq = {}
+    reconcileAutoPause()
+    return
+  end
+
+  if event == "error" then
+    noctalia.log("video-wallpaper: compositor stream error: " .. tostring(data))
+    return
+  end
+
+  if event == "WorkspacesChanged" then
+    if type(data) == "table" and type(data.workspaces) == "table" then
+      local nextWs = {}
+      for _, ws in ipairs(data.workspaces) do
+        if type(ws) == "table" and type(ws.id) == "number" then
+          nextWs[ws.id] = {
+            id = ws.id,
+            output = ws.output,
+            is_active = ws.is_active == true,
+            is_focused = ws.is_focused == true,
+            active_window_id = ws.active_window_id,
+          }
+        end
+      end
+      niriWorkspaces = nextWs
+      reconcileAutoPause()
+    end
+    return
+  end
+
+  if event == "WorkspaceActivated" then
+    if type(data) == "table" and type(data.id) == "number" then
+      local target = niriWorkspaces[data.id]
+      if target then
+        for _, ws in pairs(niriWorkspaces) do
+          if ws.output == target.output then
+            ws.is_active = (ws.id == data.id)
+          end
+          if data.focused == true then
+            ws.is_focused = (ws.id == data.id)
+          end
+        end
+        reconcileAutoPause()
+      end
+    end
+    return
+  end
+
+  if event == "WorkspaceActiveWindowChanged" then
+    if type(data) == "table" and type(data.workspace_id) == "number" then
+      local ws = niriWorkspaces[data.workspace_id]
+      if ws then
+        ws.active_window_id = data.active_window_id
+        if type(data.active_window_id) == "number" then
+          niriFocusSeq += 1
+          niriLastFocusedSeq[data.active_window_id] = niriFocusSeq
+        end
+        reconcileAutoPause()
+      end
+    end
+    return
+  end
+
+  if event == "WindowsChanged" then
+    if type(data) == "table" and type(data.windows) == "table" then
+      local nextWins = {}
+      local nextFocused = {}
+      for _, win in ipairs(data.windows) do
+        if type(win) == "table" and type(win.id) == "number" then
+          nextWins[win.id] = win
+          if niriLastFocusedSeq[win.id] then
+            nextFocused[win.id] = niriLastFocusedSeq[win.id]
+          end
+        end
+      end
+      niriWindows = nextWins
+      niriLastFocusedSeq = nextFocused
+      reconcileAutoPause()
+    end
+    return
+  end
+
+  if event == "WindowOpenedOrChanged" then
+    local win = type(data) == "table" and type(data.window) == "table" and data.window or nil
+    if win and type(win.id) == "number" then
+      niriWindows[win.id] = win
+      if win.is_focused == true then
+        niriFocusSeq += 1
+        niriLastFocusedSeq[win.id] = niriFocusSeq
+      end
+      reconcileAutoPause()
+    end
+    return
+  end
+
+  if event == "WindowClosed" then
+    if type(data) == "table" and type(data.id) == "number" then
+      niriWindows[data.id] = nil
+      niriLastFocusedSeq[data.id] = nil
+      reconcileAutoPause()
+    end
+    return
+  end
+
+  if event == "WindowLayoutsChanged" then
+    if type(data) == "table" and type(data.changes) == "table" then
+      local changed = false
+      for _, pair in ipairs(data.changes) do
+        if type(pair) == "table" and type(pair[1]) == "number" and type(pair[2]) == "table" then
+          local win = niriWindows[pair[1]]
+          if win then
+            win.layout = pair[2]
+            changed = true
+          end
+        end
+      end
+      if changed then reconcileAutoPause() end
+    end
+    return
+  end
+
+  if event == "WindowSizingModeChanged" then
+    if type(data) == "table" and type(data.id) == "number" then
+      local win = niriWindows[data.id]
+      if win then
+        win.sizing_mode = data.sizing_mode
+        reconcileAutoPause()
+      end
+    end
+    return
+  end
+
+  if event == "WindowFocusChanged" then
+    if type(data) == "table" then
+      local focusedId = type(data.id) == "number" and data.id or nil
+      if focusedId then
+        niriFocusSeq += 1
+        niriLastFocusedSeq[focusedId] = niriFocusSeq
+      end
+      for id, win in pairs(niriWindows) do
+        win.is_focused = (id == focusedId)
+      end
+      reconcileAutoPause()
+    end
+    return
+  end
+
+  if event == "WindowFocusTimestampChanged" then
+    if type(data) == "table" and type(data.id) == "number" then
+      local win = niriWindows[data.id]
+      if win then
+        win.focus_timestamp = data.focus_timestamp
+      end
+    end
+  end
+end
+
+local function refreshHyprlandState()
+  if hyprRefreshInFlight then
+    hyprRefreshPending = true
+    return
+  end
+  hyprRefreshInFlight = true
+  hyprRefreshPending = false
+
+  noctalia.runAsync({ "hyprctl", "-j", "monitors" }, function(monRes)
+    if type(monRes) == "table" and monRes.exitCode == 0 and type(monRes.stdout) == "string" then
+      local monitors = noctalia.json.decode(monRes.stdout)
+      if type(monitors) == "table" then
+        local nextActive = {}
+        local nextSpecial = {}
+        for _, m in ipairs(monitors) do
+          if type(m) == "table" and type(m.name) == "string" then
+            if type(m.activeWorkspace) == "table" then
+              nextActive[m.name] = m.activeWorkspace.id
+            end
+            if type(m.specialWorkspace) == "table" then
+              nextSpecial[m.name] = m.specialWorkspace.id
+            end
+          end
+        end
+        hyprActiveWorkspaces = nextActive
+        hyprSpecialWorkspaces = nextSpecial
+      end
+    end
+
+    noctalia.runAsync({ "hyprctl", "-j", "clients" }, function(cliRes)
+      if type(cliRes) == "table" and cliRes.exitCode == 0 and type(cliRes.stdout) == "string" then
+        local clients = noctalia.json.decode(cliRes.stdout)
+        if type(clients) == "table" then
+          hyprClients = clients
+        end
+      end
+
+      hyprRefreshInFlight = false
+      reconcileAutoPause()
+      if hyprRefreshPending then
+        refreshHyprlandState()
+      end
+    end, 2500)
+  end, 2500)
+end
+
+local HYPR_RELEVANT_EVENTS = {
+  workspace = true,
+  workspacev2 = true,
+  focusedmon = true,
+  focusedmonv2 = true,
+  fullscreen = true,
+  openwindow = true,
+  closewindow = true,
+  movewindow = true,
+  movewindowv2 = true,
+  changefloatingmode = true,
+  monitoradded = true,
+  monitorremoved = true,
+  activespecial = true,
+  activespecialv2 = true,
+}
+
+local function handleHyprlandEvent(event, data)
+  if event == "reset" then
+    hyprActiveWorkspaces = {}
+    hyprSpecialWorkspaces = {}
+    hyprClients = {}
+    reconcileAutoPause()
+    refreshHyprlandState()
+    return
+  end
+
+  if event == "error" then
+    noctalia.log("video-wallpaper: compositor stream error: " .. tostring(data))
+    return
+  end
+
+  if HYPR_RELEVANT_EVENTS[event] then
+    refreshHyprlandState()
+  end
+end
+
+local function startCompositorAutoPause()
+  if type(noctalia.compositor) ~= "table"
+    or type(noctalia.compositor.name) ~= "function"
+    or type(noctalia.compositor.subscribe) ~= "function" then
+    return
+  end
+
+  compositorName = noctalia.compositor.name() or "unknown"
+  if compositorName ~= "niri" and compositorName ~= "hyprland" then
+    return
+  end
+  if compositorName == "hyprland" and not noctalia.commandExists("hyprctl") then
+    return
+  end
+
+  compositorSubId = noctalia.compositor.subscribe({
+    events = { "workspaces", "windows" },
+  }, function(event, data)
+    if compositorName == "niri" then
+      handleNiriEvent(event, data)
+    elseif compositorName == "hyprland" then
+      handleHyprlandEvent(event, data)
+    end
+  end)
+
+  if compositorSubId ~= nil then
+    compositorAutoPauseActive = true
+    if compositorName == "hyprland" then
+      refreshHyprlandState()
+    end
+  else
+    noctalia.log("video-wallpaper: failed to subscribe to '" .. tostring(compositorName) .. "' events; falling back to mpvpaper auto-pause")
   end
 end
 
@@ -814,9 +1524,17 @@ local function applyAll()
   end
 end
 
--- Drives the seconds-based slideshow timer for every active, unpaused output.
+-- Drives the seconds-based slideshow timer for every active, unpaused output
+-- and retries any pending workspace-aware auto-pause IPC updates.
 function update()
   if not available then return end
+
+  if compositorAutoPauseActive then
+    for connector in pairs(assignments) do
+      syncAutoPauseFor(connector)
+    end
+  end
+
   if slideshowIntervalSeconds <= 0 then return end
 
   local now = noctalia.nowMs()
@@ -824,7 +1542,7 @@ function update()
 
   local due = {}
   for connector, path in pairs(assignments) do
-    if not isPaused[connector] then
+    if not isEffectivelyPaused(connector) then
       local st = ensureConnectorState(connector, path)
       if now - st.lastSwitchMs >= intervalMs then
         table.insert(due, connector)
@@ -859,9 +1577,14 @@ function onOutputsChanged()
   end
 
   lastPresent = present
+  reconcileAutoPause()
 end
 
 function onExit(signal)
+  if compositorSubId ~= nil and type(noctalia.compositor) == "table" and type(noctalia.compositor.unsubscribe) == "function" then
+    noctalia.compositor.unsubscribe(compositorSubId)
+    compositorSubId = nil
+  end
   for connector in pairs(assignments) do
     killMpvpaper(connector, nil, signal)
   end
@@ -976,29 +1699,39 @@ noctalia.mkdirAll(STATE_DIR)
 noctalia.mkdirAll(RUNTIME_DIR)
 loadAssignments()
 loadPlaybackState()
-lastMpvConfigSignature = mpvConfigSignature()
 
 available = noctalia.commandExists("mpvpaper")
 if available then
+  startCompositorAutoPause()
+  lastMpvConfigSignature = mpvConfigSignature()
+  prewarmThumbnails()
   probeAutoModeSupport(function()
+    lastMpvConfigSignature = mpvConfigSignature()
     lastPresent = presentOutputs()
     applyAll()
   end)
 else
+  lastMpvConfigSignature = mpvConfigSignature()
   noctalia.notifyError("Video Wallpaper", "mpvpaper is not installed")
 end
 
 publish()
 noctalia.state.set("configRevision", configRevision)
+noctalia.state.set("thumbCacheRevision", thumbCacheRevision)
 
 function onConfigChanged()
   resetShuffleBags()
   configRevision += 1
   noctalia.state.set("configRevision", configRevision)
+  if available then
+    prewarmThumbnails()
+  end
 
   local sig = mpvConfigSignature()
   if sig ~= lastMpvConfigSignature then
     lastMpvConfigSignature = sig
     applyAll()
+  else
+    reconcileAutoPause()
   end
 end
