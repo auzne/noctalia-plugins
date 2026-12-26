@@ -5,7 +5,7 @@ Fork of the official Noctalia [`mpvpaper`](https://github.com/noctalia-dev/offic
 ## Improvements over upstream
 
 - **Sequence & Shuffle modes**: Switch between deterministic sequence playback and no-repeat Fisher-Yates shuffle with real navigation history.
-- **Interval in seconds**: Set the auto-advance interval directly in seconds (`0` disables auto-advance) without restarting `mpvpaper`.
+- **Interval & On-Video-End auto-change**: Switch wallpapers on a fixed seconds interval or automatically when each video finishes, with optional **Min (s)** (loop short videos until at least min) and **Max (s)** (cap long videos at max) bounds.
 - **Skip & Previous controls**: Step forward or backward across all configured video directories with seamless in-place switching over mpv's JSON IPC socket (works even when auto-advance is off).
 - **Direct Settings button**: Open the plugin's settings page right from the picker header.
 - **Full-list toggle**: Switch between paginated pages (24 per page) and a single scrollable list showing every video at once (persisted across sessions).
@@ -59,7 +59,8 @@ Replace `[connector]` with your display name (e.g. `DP-1`), or omit it to target
 - `noctalia msg plugin auzne/video-wallpaper:service all next [connector]` — Skip to the next video (sequence or shuffle).
 - `noctalia msg plugin auzne/video-wallpaper:service all prev [connector]` — Go to the previous video (walks back through shuffle history in shuffle mode).
 - `noctalia msg plugin auzne/video-wallpaper:service all mode <sequence|shuffle|toggle>` — Set or toggle playback order.
-- `noctalia msg plugin auzne/video-wallpaper:service all slideshow <seconds>` — Set auto-advance interval in seconds (`0` disables auto-advance).
+- `noctalia msg plugin auzne/video-wallpaper:service all slideshow <seconds|off>` — Set fixed auto-advance interval in seconds (`0` or `off` disables auto-advance).
+- `noctalia msg plugin auzne/video-wallpaper:service all slideshow on-end [min] [max]` — Advance when each video ends, optionally looping short videos until `min` seconds and capping long videos at `max` seconds (`0` = no limit).
 - `noctalia msg plugin auzne/video-wallpaper:service all pause [connector]` — Pause playback.
 - `noctalia msg plugin auzne/video-wallpaper:service all resume [connector]` — Resume playback.
 - `noctalia msg plugin auzne/video-wallpaper:service all toggle [connector]` — Toggle pause/resume.

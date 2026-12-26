@@ -32,14 +32,17 @@ local autoPauseInFlight = {} -- connector -> true while an auto-pause IPC comman
 local autoPauseSeq = {}      -- connector -> monotonic generation invalidated on start/kill
 local autoFrozen = {}        -- connector -> true when auto-paused via SIGSTOP/cgroup fallback
 local pausedAtMs = {}        -- connector -> timestamp when effectively paused (preserves countdown)
-local connectorState = {}    -- connector -> { history, historyPos, shuffleBag, lastSwitchMs }
+local connectorState = {}    -- connector -> { history, historyPos, shuffleBag, lastSwitchMs, durationSec, durationPath, syncedPath, probeAttempts, probeInFlight }
 local switchSeq = {}         -- connector -> monotonic counter for in-flight IPC switches
+local endTimerSeq = {}       -- connector -> monotonic counter for sub-second end-of-video timers
+local durationCache = {}     -- videoPath -> duration in seconds (cached in memory)
 
 local available = false
 local mpvpaperSupportsAutoMode = false
 local python3Available = nil
 local socatAvailable = nil
 local ffmpegAvailable = nil
+local ffprobeAvailable = nil
 
 local THUMB_PREWARM_CONCURRENT = 2
 local thumbPrewarmQueue = {}
@@ -67,7 +70,10 @@ local hyprClients = {}           -- array of client tables from `hyprctl -j clie
 local hyprRefreshInFlight = false
 local hyprRefreshPending = false
 
-local slideshowIntervalSeconds = 0 -- 0 disables auto-advance
+local slideshowTrigger = "off"     -- "off" | "interval" | "on_end"
+local slideshowIntervalSeconds = 0 -- fixed interval in seconds (when trigger == "interval")
+local slideshowMinIntervalSeconds = 0 -- minimum play seconds in "on_end" mode (0 = none)
+local slideshowMaxIntervalSeconds = 0 -- maximum play seconds in "on_end" mode (0 = none)
 local slideshowMode = "sequence"   -- "sequence" | "shuffle"
 local configRevision = 0
 local lastMpvConfigSignature = ""
@@ -75,6 +81,50 @@ local lastMpvConfigSignature = ""
 local desiredAutoPause
 local syncAutoPauseFor
 local reconcileAutoPause
+local isEffectivelyPaused
+local probePlaybackState
+local stepConnector
+
+local PY_IPC_PROBE_SCRIPT = [=[
+import json, socket, sys
+sock_path = sys.argv[1]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(1.5)
+s.connect(sock_path)
+reqs = [
+    {"command": ["get_property", "path"], "request_id": 1},
+    {"command": ["get_property", "duration"], "request_id": 2},
+    {"command": ["get_property", "time-pos"], "request_id": 3},
+]
+for req in reqs:
+    s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+results = {}
+buf = b""
+while len(results) < 3:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    buf += chunk
+    while b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        try:
+            msg = json.loads(line.decode("utf-8", "replace"))
+        except Exception:
+            continue
+        if isinstance(msg, dict):
+            rid = msg.get("request_id")
+            if rid in (1, 2, 3):
+                results[rid] = msg
+s.close()
+out = {}
+if results.get(1, {}).get("error") == "success":
+    out["path"] = results[1].get("data")
+if results.get(2, {}).get("error") == "success":
+    out["duration"] = results[2].get("data")
+if results.get(3, {}).get("error") == "success":
+    out["time_pos"] = results[3].get("data")
+print(json.dumps(out))
+]=]
 
 local PY_IPC_SCRIPT = [[
 import json, socket, sys
@@ -150,10 +200,34 @@ local function normalizeMode(mode)
   return "sequence"
 end
 
+local function normalizeTrigger(trigger)
+  if trigger == "interval" or trigger == "on_end" then return trigger end
+  return "off"
+end
+
 local function normalizeInterval(seconds)
   local n = tonumber(seconds)
   if n == nil or n <= 0 then return 0 end
   return math.floor(n)
+end
+
+local function normalizeBounds(minSeconds, maxSeconds)
+  local minS = normalizeInterval(minSeconds)
+  local maxS = normalizeInterval(maxSeconds)
+  if maxS > 0 and minS > maxS then
+    maxS = minS
+  end
+  return minS, maxS
+end
+
+local function cancelEndTimer(connector)
+  endTimerSeq[connector] = (endTimerSeq[connector] or 0) + 1
+end
+
+local function cancelAllEndTimers()
+  for connector in pairs(assignments) do
+    cancelEndTimer(connector)
+  end
 end
 
 local function normalizedAutoPauseMode()
@@ -230,7 +304,10 @@ end
 local function persistPlaybackState()
   noctalia.mkdirAll(STATE_DIR)
   noctalia.writeFile(PLAYBACK_FILE, noctalia.json.encode({
+    trigger = slideshowTrigger,
     interval = slideshowIntervalSeconds,
+    minInterval = slideshowMinIntervalSeconds,
+    maxInterval = slideshowMaxIntervalSeconds,
     mode = slideshowMode,
   }) or "")
 end
@@ -243,6 +320,18 @@ local function loadPlaybackState()
       if type(decoded.interval) == "number" then
         slideshowIntervalSeconds = normalizeInterval(decoded.interval)
       end
+      if type(decoded.minInterval) == "number" or type(decoded.maxInterval) == "number" then
+        slideshowMinIntervalSeconds, slideshowMaxIntervalSeconds =
+          normalizeBounds(decoded.minInterval, decoded.maxInterval)
+      end
+      if type(decoded.trigger) == "string" then
+        slideshowTrigger = normalizeTrigger(decoded.trigger)
+        if slideshowTrigger == "interval" and slideshowIntervalSeconds <= 0 then
+          slideshowTrigger = "off"
+        end
+      else
+        slideshowTrigger = slideshowIntervalSeconds > 0 and "interval" or "off"
+      end
       if type(decoded.mode) == "string" then
         slideshowMode = normalizeMode(decoded.mode)
       end
@@ -250,12 +339,19 @@ local function loadPlaybackState()
   end
 end
 
+local function publishPlaybackState()
+  noctalia.state.set("slideshowTrigger", slideshowTrigger)
+  noctalia.state.set("slideshowInterval", slideshowIntervalSeconds)
+  noctalia.state.set("slideshowMinInterval", slideshowMinIntervalSeconds)
+  noctalia.state.set("slideshowMaxInterval", slideshowMaxIntervalSeconds)
+  noctalia.state.set("slideshowMode", slideshowMode)
+end
+
 local function publish()
   noctalia.state.set("assignments", assignments)
   noctalia.state.set("available", available)
   noctalia.state.set("paused", isPaused)
-  noctalia.state.set("slideshowInterval", slideshowIntervalSeconds)
-  noctalia.state.set("slideshowMode", slideshowMode)
+  publishPlaybackState()
 end
 
 -- ==============================================================================
@@ -427,12 +523,33 @@ local function resetShuffleBags()
   end
 end
 
-local function resetTimers()
+local function resetTimers(resetSync)
   local now = noctalia.nowMs()
   for connector, path in pairs(assignments) do
     local st = ensureConnectorState(connector, path)
     st.lastSwitchMs = now
+    cancelEndTimer(connector)
+    if resetSync then
+      st.syncedPath = nil
+      st.probeAttempts = 0
+    end
   end
+end
+
+local function markConnectorTrackLoaded(connector, path)
+  local st = ensureConnectorState(connector, path)
+  st.lastSwitchMs = noctalia.nowMs()
+  st.syncedPath = nil
+  st.probeAttempts = 0
+  st.probeInFlight = false
+  if durationCache[path] ~= nil then
+    st.durationSec = durationCache[path]
+    st.durationPath = path
+  else
+    st.durationSec = nil
+    st.durationPath = nil
+  end
+  cancelEndTimer(connector)
 end
 
 -- ==============================================================================
@@ -535,6 +652,154 @@ local function sendMpvCommand(connector, commandArgs, callback)
   end
 
   callback(false)
+end
+
+local function hasFfprobe()
+  if ffprobeAvailable == nil then
+    ffprobeAvailable = noctalia.commandExists("ffprobe")
+  end
+  return ffprobeAvailable == true
+end
+
+local function probeDurationWithFfprobe(connector, path)
+  if not hasFfprobe() then return end
+  local st = connectorState[connector]
+  if not st or st.probeInFlight then return end
+
+  st.probeInFlight = true
+  st.probeAttempts = (st.probeAttempts or 0) + 1
+  local cmd = {
+    "ffprobe",
+    "-v", "error",
+    "-show_entries", "format=duration",
+    "-of", "default=noprint_wrappers=1:nokey=1",
+    path,
+  }
+  noctalia.runAsync(cmd, function(result)
+    if connectorState[connector] ~= st then return end
+    st.probeInFlight = false
+    if assignments[connector] ~= path then return end
+    if type(result) == "table" and result.exitCode == 0 and type(result.stdout) == "string" then
+      local dur = tonumber(noctalia.string.trim(result.stdout))
+      if dur ~= nil and dur > 0 then
+        durationCache[path] = dur
+        st.durationSec = dur
+        st.durationPath = path
+        st.syncedPath = path
+      end
+    end
+  end, 3000)
+end
+
+-- Queries the currently playing video's path, duration, and playback position
+-- from mpv's JSON IPC socket so "on_end" mode tracks exact video length and
+-- anchors elapsed time to mpv's real playback clock.
+probePlaybackState = function(connector)
+  if slideshowTrigger ~= "on_end" then return end
+  local path = assignments[connector]
+  if type(path) ~= "string" or path == "" then return end
+
+  local st = ensureConnectorState(connector, path)
+  if st.probeInFlight then return end
+  if st.syncedPath == path and st.durationPath == path and type(st.durationSec) == "number" and st.durationSec > 0 then
+    return
+  end
+
+  local sock = ipcSocketPath(connector)
+  checkIpcTransport()
+
+  if python3Available and noctalia.fileExists(sock) then
+    st.probeInFlight = true
+    st.probeAttempts = (st.probeAttempts or 0) + 1
+    noctalia.runAsync({ "python3", "-c", PY_IPC_PROBE_SCRIPT, sock }, function(result)
+      if connectorState[connector] ~= st then return end
+      st.probeInFlight = false
+      if assignments[connector] ~= path then return end
+
+      if type(result) == "table" and result.exitCode == 0 and type(result.stdout) == "string" and result.stdout ~= "" then
+        local decoded = noctalia.json.decode(result.stdout)
+        if type(decoded) == "table" and decoded.path == path then
+          local dur = tonumber(decoded.duration)
+          local pos = tonumber(decoded.time_pos)
+          if dur ~= nil and dur > 0 then
+            durationCache[path] = dur
+            st.durationSec = dur
+            st.durationPath = path
+            st.syncedPath = path
+
+            -- Anchor elapsed time to mpv's real time-pos on the first sync
+            -- (skip if paused, already past first loop, or already past max).
+            if not isEffectivelyPaused(connector) and pos ~= nil and pos >= 0 and pos < dur then
+              local now = noctalia.nowMs()
+              local currentElapsedSec = (now - st.lastSwitchMs) / 1000
+              if currentElapsedSec < dur and (slideshowMaxIntervalSeconds == 0 or pos < slideshowMaxIntervalSeconds) then
+                st.lastSwitchMs = now - math.floor(pos * 1000)
+              end
+            end
+            return
+          end
+        end
+      end
+
+      -- Fallback to ffprobe if mpv IPC did not return duration after initial retries.
+      if (st.probeAttempts or 0) >= 3 and durationCache[path] == nil then
+        probeDurationWithFfprobe(connector, path)
+      end
+    end, 2500)
+    return
+  end
+
+  if durationCache[path] ~= nil then
+    st.durationSec = durationCache[path]
+    st.durationPath = path
+    st.syncedPath = path
+    return
+  end
+
+  probeDurationWithFfprobe(connector, path)
+end
+
+-- Computes target playback duration in seconds for "on_end" mode:
+-- - If duration < minSec: loops whole video iterations until >= minSec.
+-- - Otherwise: plays once until duration.
+-- - If maxSec > 0 and target > maxSec: caps at maxSec.
+local function computeOnEndTargetSeconds(duration, minSec, maxSec)
+  if type(duration) == "number" and duration > 0 then
+    local target = duration
+    if minSec > 0 and duration < minSec then
+      local loops = math.ceil((minSec - 0.05) / duration)
+      target = math.max(1, loops) * duration
+    end
+    if maxSec > 0 and target > maxSec then
+      target = maxSec
+    end
+    return target
+  end
+
+  if maxSec > 0 then
+    return maxSec
+  end
+  return nil
+end
+
+local function armPrecisionSwitch(connector, path, remainingMs)
+  local sleepMs = math.max(0, remainingMs - 50)
+  if sleepMs <= 0 then
+    stepConnector(connector, 1)
+    return
+  end
+
+  local seq = (endTimerSeq[connector] or 0) + 1
+  endTimerSeq[connector] = seq
+
+  local delayStr = string.format("%.3f", sleepMs / 1000)
+  noctalia.runAsync("sleep " .. delayStr, function()
+    if endTimerSeq[connector] ~= seq then return end
+    if assignments[connector] ~= path then return end
+    if slideshowTrigger ~= "on_end" then return end
+    if isEffectivelyPaused(connector) then return end
+    stepConnector(connector, 1)
+  end, 5000)
 end
 
 -- ==============================================================================
@@ -654,12 +919,13 @@ end
 -- ── PROCESS MANAGEMENT ─────────────────────────────────────────────────────
 -- ==============================================================================
 
-local function isEffectivelyPaused(connector)
+isEffectivelyPaused = function(connector)
   return isPaused[connector] == true or autoPaused[connector] == true
 end
 
 local function updatePauseClock(connector)
   if isEffectivelyPaused(connector) then
+    cancelEndTimer(connector)
     if pausedAtMs[connector] == nil then
       pausedAtMs[connector] = noctalia.nowMs()
     end
@@ -715,6 +981,7 @@ local function killMpvpaper(connector, callback, signal)
   autoPauseSeq[connector] = (autoPauseSeq[connector] or 0) + 1
   autoFrozen[connector] = false
   pausedAtMs[connector] = nil
+  cancelEndTimer(connector)
 
   local function afterKill(result)
     noctalia.removeFile(ipcSocketPath(connector))
@@ -780,10 +1047,15 @@ local function startMpvpaper(connector, path)
       cmd = "systemd-run --user --scope " .. propsCmd .. "--unit=" .. shellQuote(unitName) .. " " .. cmd
     end
 
+    markConnectorTrackLoaded(connector, path)
+
     noctalia.runAsync("exec " .. cmd .. " >/dev/null 2>&1 &", function() end)
     noctalia.runAsync("sleep 0.8", function()
       forEachOutput(connector, function(name) noctalia.setWallpaperEnabled(name, false) end)
       syncAutoPauseFor(connector)
+      if assignments[connector] == path and slideshowTrigger == "on_end" then
+        probePlaybackState(connector)
+      end
     end)
   end)
 end
@@ -794,11 +1066,19 @@ end
 local function switchVideoInPlace(connector, path)
   local seq = (switchSeq[connector] or 0) + 1
   switchSeq[connector] = seq
+  cancelEndTimer(connector)
 
   sendMpvCommand(connector, { "loadfile", path, "replace" }, function(ok)
     if switchSeq[connector] ~= seq then return end
     if ok then
+      markConnectorTrackLoaded(connector, path)
       updateStaticWallpaper(connector, path)
+      if slideshowTrigger == "on_end" then
+        noctalia.runAsync("sleep 0.35", function()
+          if switchSeq[connector] ~= seq or assignments[connector] ~= path then return end
+          probePlaybackState(connector)
+        end)
+      end
     else
       startMpvpaper(connector, path)
     end
@@ -1446,11 +1726,18 @@ local function setVideo(connector, path)
   publish()
 end
 
-local function stepConnector(connector, direction)
+stepConnector = function(connector, direction)
   if not available or assignments[connector] == nil then return end
 
   local targetPath = direction >= 0 and pickNextPath(connector) or pickPrevPath(connector)
-  if not targetPath then return end
+  if not targetPath then
+    local st = connectorState[connector]
+    if st then
+      st.lastSwitchMs = noctalia.nowMs()
+    end
+    cancelEndTimer(connector)
+    return
+  end
 
   assignments[connector] = targetPath
   persist()
@@ -1483,16 +1770,64 @@ local function stepTargets(connector, direction)
   end
 end
 
+local function probeAllForOnEnd()
+  if slideshowTrigger ~= "on_end" then return end
+  for connector in pairs(assignments) do
+    probePlaybackState(connector)
+  end
+end
+
+local function setSlideshowTrigger(trigger)
+  local normalized = normalizeTrigger(trigger)
+  local changed = normalized ~= slideshowTrigger
+
+  if normalized == "interval" and slideshowIntervalSeconds <= 0 then
+    slideshowIntervalSeconds = 60
+    changed = true
+  end
+
+  slideshowTrigger = normalized
+  if changed then
+    persistPlaybackState()
+    resetTimers(normalized == "on_end")
+    probeAllForOnEnd()
+  end
+  publishPlaybackState()
+end
+
 local function setSlideshowInterval(seconds)
   local normalized = normalizeInterval(seconds)
-  if normalized == slideshowIntervalSeconds then
-    noctalia.state.set("slideshowInterval", slideshowIntervalSeconds)
-    return
-  end
+  local nextTrigger = normalized > 0 and "interval" or "off"
+  local changed = normalized ~= slideshowIntervalSeconds or nextTrigger ~= slideshowTrigger
+
   slideshowIntervalSeconds = normalized
-  persistPlaybackState()
-  resetTimers()
-  noctalia.state.set("slideshowInterval", slideshowIntervalSeconds)
+  slideshowTrigger = nextTrigger
+  if changed then
+    persistPlaybackState()
+    resetTimers(false)
+  end
+  publishPlaybackState()
+end
+
+local function setSlideshowBounds(minSeconds, maxSeconds, activateOnEnd)
+  local nextMin, nextMax = normalizeBounds(minSeconds, maxSeconds)
+  local nextTrigger = activateOnEnd and "on_end" or slideshowTrigger
+  local changed = nextMin ~= slideshowMinIntervalSeconds
+    or nextMax ~= slideshowMaxIntervalSeconds
+    or nextTrigger ~= slideshowTrigger
+
+  slideshowMinIntervalSeconds = nextMin
+  slideshowMaxIntervalSeconds = nextMax
+  slideshowTrigger = nextTrigger
+
+  if changed then
+    persistPlaybackState()
+    cancelAllEndTimers()
+    if slideshowTrigger == "on_end" then
+      probeAllForOnEnd()
+    end
+  end
+  publishPlaybackState()
 end
 
 local function setSlideshowMode(mode)
@@ -1524,8 +1859,8 @@ local function applyAll()
   end
 end
 
--- Drives the seconds-based slideshow timer for every active, unpaused output
--- and retries any pending workspace-aware auto-pause IPC updates.
+-- Drives the slideshow timer (fixed interval or video-end with min/max bounds)
+-- for every active, unpaused output and retries pending auto-pause IPC updates.
 function update()
   if not available then return end
 
@@ -1535,17 +1870,49 @@ function update()
     end
   end
 
-  if slideshowIntervalSeconds <= 0 then return end
+  if slideshowTrigger == "off" then return end
 
   local now = noctalia.nowMs()
-  local intervalMs = slideshowIntervalSeconds * 1000
-
   local due = {}
-  for connector, path in pairs(assignments) do
-    if not isEffectivelyPaused(connector) then
-      local st = ensureConnectorState(connector, path)
-      if now - st.lastSwitchMs >= intervalMs then
-        table.insert(due, connector)
+
+  if slideshowTrigger == "interval" then
+    if slideshowIntervalSeconds <= 0 then return end
+    local intervalMs = slideshowIntervalSeconds * 1000
+    for connector, path in pairs(assignments) do
+      if not isEffectivelyPaused(connector) then
+        local st = ensureConnectorState(connector, path)
+        if now - st.lastSwitchMs >= intervalMs then
+          table.insert(due, connector)
+        end
+      end
+    end
+  elseif slideshowTrigger == "on_end" then
+    for connector, path in pairs(assignments) do
+      if not isEffectivelyPaused(connector) then
+        local st = ensureConnectorState(connector, path)
+        if st.durationPath ~= path and durationCache[path] ~= nil then
+          st.durationSec = durationCache[path]
+          st.durationPath = path
+        end
+        if st.syncedPath ~= path and not st.probeInFlight and (st.probeAttempts or 0) < 6 then
+          probePlaybackState(connector)
+        end
+
+        local duration = st.durationPath == path and st.durationSec or nil
+        local targetSec = computeOnEndTargetSeconds(
+          duration,
+          slideshowMinIntervalSeconds,
+          slideshowMaxIntervalSeconds
+        )
+        if targetSec ~= nil and targetSec > 0 then
+          local elapsedMs = now - st.lastSwitchMs
+          local remainingMs = math.floor(targetSec * 1000) - elapsedMs
+          if remainingMs <= 50 then
+            table.insert(due, connector)
+          elseif remainingMs <= 1250 then
+            armPrecisionSwitch(connector, path, remainingMs)
+          end
+        end
       end
     end
   end
@@ -1659,12 +2026,46 @@ function onIpc(event, payload)
     stepTargets(payload, -1)
 
   elseif event == "slideshow" then
-    local seconds = tonumber(payload)
+    local raw = type(payload) == "string" and noctalia.string.trim(payload) or tostring(payload or "")
+    if raw == "off" then
+      setSlideshowTrigger("off")
+      return
+    end
+    local onEndRest = raw:match("^on%-end%s*(.*)$") or raw:match("^on_end%s*(.*)$")
+    if onEndRest ~= nil then
+      local tokens = {}
+      for tok in onEndRest:gmatch("%S+") do table.insert(tokens, tok) end
+      if #tokens == 0 then
+        setSlideshowTrigger("on_end")
+      elseif #tokens == 1 then
+        local minS = tonumber(tokens[1])
+        if minS == nil then
+          noctalia.log("video-wallpaper: invalid on-end min interval: " .. tostring(tokens[1]))
+          return
+        end
+        setSlideshowBounds(minS, 0, true)
+      else
+        local minS = tonumber(tokens[1])
+        local maxS = tonumber(tokens[2])
+        if minS == nil or maxS == nil then
+          noctalia.log("video-wallpaper: invalid on-end min/max intervals: " .. raw)
+          return
+        end
+        setSlideshowBounds(minS, maxS, true)
+      end
+      return
+    end
+
+    local seconds = tonumber(raw)
     if seconds == nil then
-      noctalia.log("video-wallpaper: invalid slideshow IPC payload (expected seconds): " .. tostring(payload))
+      noctalia.log("video-wallpaper: invalid slideshow IPC payload (expected seconds, 'off', or 'on-end [min] [max]'): " .. raw)
       return
     end
     setSlideshowInterval(seconds)
+
+  elseif event == "on-end" then
+    local raw = type(payload) == "string" and noctalia.string.trim(payload) or ""
+    onIpc("slideshow", raw ~= "" and ("on-end " .. raw) or "on-end")
 
   elseif event == "mode" then
     if payload == "toggle" then
@@ -1687,7 +2088,9 @@ noctalia.state.watch("command", function(cmd)
   elseif cmd.action == "toggle" then onIpc("toggle", cmd.connector)
   elseif cmd.action == "next" then stepTargets(cmd.connector, 1)
   elseif cmd.action == "prev" then stepTargets(cmd.connector, -1)
+  elseif cmd.action == "set-trigger" then setSlideshowTrigger(cmd.trigger)
   elseif cmd.action == "set-interval" then setSlideshowInterval(cmd.interval)
+  elseif cmd.action == "set-bounds" then setSlideshowBounds(cmd.minInterval, cmd.maxInterval, cmd.activateOnEnd)
   elseif cmd.action == "set-mode" then setSlideshowMode(cmd.mode) end
 end)
 

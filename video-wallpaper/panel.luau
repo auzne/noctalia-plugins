@@ -32,10 +32,16 @@ local available = true
 local errorMessage = ""
 local cmdNonce = 0
 
+local slideshowTrigger = "off" -- "off" | "interval" | "on_end"
 local slideshowSeconds = 0
+local slideshowMinSeconds = 0
+local slideshowMaxSeconds = 0
 local slideshowMode = "sequence" -- "sequence" | "shuffle"
 local intervalDraft = "0"
 local intervalInputRev = 1
+local minDraft = "0"
+local maxDraft = "0"
+local boundsInputRev = 1
 
 local thumbPaths = {}   -- path -> cached downscaled jpg path
 local thumbPending = {} -- path -> true while generating
@@ -162,20 +168,65 @@ local function parseSeconds(text)
   return math.floor(n)
 end
 
+local function normalizeTrigger(trigger)
+  if trigger == "interval" or trigger == "on_end" then return trigger end
+  return "off"
+end
+
 local function commitInterval(text)
   local parsed = parseSeconds(text)
   if parsed == nil then return false end
   slideshowSeconds = parsed
+  slideshowTrigger = parsed > 0 and "interval" or "off"
   intervalDraft = tostring(parsed)
   sendCommand("set-interval", { interval = parsed })
   return true
 end
 
-local function flushPendingInterval()
-  local parsed = parseSeconds(intervalDraft)
-  if parsed ~= nil and parsed ~= slideshowSeconds then
-    commitInterval(intervalDraft)
+local function commitBounds(minText, maxText)
+  local parsedMin = parseSeconds(minText)
+  local parsedMax = parseSeconds(maxText)
+  if parsedMin == nil or parsedMax == nil then return false end
+  if parsedMax > 0 and parsedMax < parsedMin then return false end
+  slideshowMinSeconds = parsedMin
+  slideshowMaxSeconds = parsedMax
+  minDraft = tostring(parsedMin)
+  maxDraft = tostring(parsedMax)
+  sendCommand("set-bounds", {
+    minInterval = parsedMin,
+    maxInterval = parsedMax,
+    activateOnEnd = slideshowTrigger == "on_end",
+  })
+  return true
+end
+
+local function flushPendingInputs()
+  if slideshowTrigger == "interval" then
+    local parsed = parseSeconds(intervalDraft)
+    if parsed ~= nil and parsed ~= slideshowSeconds then
+      commitInterval(intervalDraft)
+    end
+  elseif slideshowTrigger == "on_end" then
+    local parsedMin = parseSeconds(minDraft)
+    local parsedMax = parseSeconds(maxDraft)
+    if parsedMin ~= nil and parsedMax ~= nil
+      and not (parsedMax > 0 and parsedMax < parsedMin)
+      and (parsedMin ~= slideshowMinSeconds or parsedMax ~= slideshowMaxSeconds) then
+      commitBounds(minDraft, maxDraft)
+    end
   end
+end
+
+local function setTrigger(trigger)
+  local nextTrigger = normalizeTrigger(trigger)
+  if nextTrigger == "interval" and slideshowSeconds <= 0 then
+    slideshowSeconds = 60
+    intervalDraft = "60"
+    intervalInputRev += 1
+  end
+  slideshowTrigger = nextTrigger
+  sendCommand("set-trigger", { trigger = nextTrigger })
+  render()
 end
 
 local function setMode(mode)
@@ -516,6 +567,31 @@ render = function()
     intervalStatusText = tostring(slideshowSeconds) .. "s"
   end
 
+  local parsedMin = parseSeconds(minDraft)
+  local parsedMax = parseSeconds(maxDraft)
+  local boundsNumbersValid = parsedMin ~= nil and parsedMax ~= nil
+  local boundsOrderValid = boundsNumbersValid and not (parsedMax > 0 and parsedMax < parsedMin)
+  local boundsDirty = boundsOrderValid
+    and (parsedMin ~= slideshowMinSeconds or parsedMax ~= slideshowMaxSeconds)
+
+  local boundsStatusText
+  local boundsStatusColor = "on_surface_variant"
+  if not boundsNumbersValid then
+    boundsStatusText = tr("interval_invalid")
+    boundsStatusColor = "error"
+  elseif not boundsOrderValid then
+    boundsStatusText = tr("bounds_invalid_order")
+    boundsStatusColor = "error"
+  elseif slideshowMinSeconds > 0 and slideshowMaxSeconds > 0 then
+    boundsStatusText = tostring(slideshowMinSeconds) .. "s – " .. tostring(slideshowMaxSeconds) .. "s"
+  elseif slideshowMinSeconds > 0 then
+    boundsStatusText = "≥ " .. tostring(slideshowMinSeconds) .. "s"
+  elseif slideshowMaxSeconds > 0 then
+    boundsStatusText = "≤ " .. tostring(slideshowMaxSeconds) .. "s"
+  else
+    boundsStatusText = tr("on_end_status")
+  end
+
   local playbackRow = ui.row({ gap = 8, align = "center" }, {
     ui.label({ text = tr("output"), fontSize = 12, color = "on_surface_variant" }),
     ui.select({
@@ -573,30 +649,94 @@ render = function()
       onClick = "onSelectShuffle",
     }),
     ui.spacer({ flexGrow = 1 }),
-    ui.label({ text = tr("interval_seconds"), fontSize = 12, color = "on_surface_variant" }),
-    ui.input({
-      key = "interval_" .. tostring(intervalInputRev),
-      width = 88,
-      value = intervalDraft,
-      placeholder = "0",
-      onChange = "onIntervalChange",
-      onSubmit = "onIntervalSubmit",
+    ui.label({ text = tr("auto_change"), fontSize = 12, color = "on_surface_variant" }),
+    ui.button({
+      text = tr("change_off"),
+      variant = slideshowTrigger == "off" and "primary" or "outline",
+      selected = slideshowTrigger == "off",
+      onClick = "onSelectTriggerOff",
     }),
     ui.button({
-      glyph = "check",
-      variant = draftDirty and "primary" or "outline",
-      tooltip = tr("apply_interval"),
-      enabled = draftDirty,
-      onClick = "onApplyInterval",
+      text = tr("change_interval"),
+      glyph = "clock",
+      variant = slideshowTrigger == "interval" and "primary" or "outline",
+      selected = slideshowTrigger == "interval",
+      onClick = "onSelectTriggerInterval",
     }),
-    ui.label({
-      text = intervalStatusText,
-      fontSize = 12,
-      color = intervalStatusColor,
-      width = 48,
-      textAlign = "end",
+    ui.button({
+      text = tr("change_on_end"),
+      glyph = "movie",
+      variant = slideshowTrigger == "on_end" and "primary" or "outline",
+      selected = slideshowTrigger == "on_end",
+      onClick = "onSelectTriggerOnEnd",
     }),
   })
+
+  local timingRow = nil
+  if slideshowTrigger == "interval" then
+    timingRow = ui.row({ gap = 8, align = "center" }, {
+      ui.label({ text = tr("interval_seconds"), fontSize = 12, color = "on_surface_variant" }),
+      ui.input({
+        key = "interval_" .. tostring(intervalInputRev),
+        width = 88,
+        value = intervalDraft,
+        placeholder = "60",
+        onChange = "onIntervalChange",
+        onSubmit = "onIntervalSubmit",
+      }),
+      ui.button({
+        glyph = "check",
+        variant = draftDirty and "primary" or "outline",
+        tooltip = tr("apply_interval"),
+        enabled = draftDirty,
+        onClick = "onApplyInterval",
+      }),
+      ui.spacer({ flexGrow = 1 }),
+      ui.label({
+        text = intervalStatusText,
+        fontSize = 12,
+        color = intervalStatusColor,
+        textAlign = "end",
+      }),
+    })
+  elseif slideshowTrigger == "on_end" then
+    timingRow = ui.row({ gap = 8, align = "center" }, {
+      ui.label({ text = tr("min_seconds"), fontSize = 12, color = "on_surface_variant" }),
+      ui.input({
+        key = "min_" .. tostring(boundsInputRev),
+        width = 84,
+        value = minDraft,
+        placeholder = "0",
+        tooltip = tr("min_seconds_tooltip"),
+        onChange = "onMinChange",
+        onSubmit = "onMinSubmit",
+      }),
+      ui.label({ text = tr("max_seconds"), fontSize = 12, color = "on_surface_variant" }),
+      ui.input({
+        key = "max_" .. tostring(boundsInputRev),
+        width = 84,
+        value = maxDraft,
+        placeholder = "0",
+        tooltip = tr("max_seconds_tooltip"),
+        onChange = "onMaxChange",
+        onSubmit = "onMaxSubmit",
+      }),
+      ui.button({
+        glyph = "check",
+        variant = boundsDirty and "primary" or "outline",
+        tooltip = tr("apply_bounds"),
+        enabled = boundsDirty,
+        onClick = "onApplyBounds",
+      }),
+      ui.spacer({ flexGrow = 1 }),
+      ui.label({
+        text = boundsStatusText,
+        fontSize = 12,
+        color = boundsStatusColor,
+        textAlign = "end",
+      }),
+    })
+  end
 
   local footerChildren = {
     ui.row({ align = "center", gap = 8 }, {
@@ -625,11 +765,14 @@ render = function()
     ui.row({ align = "center", justify = "space_between", gap = 8 }, headerContent),
     playbackRow,
     slideshowRow,
-    ui.scroll({ flexGrow = 1, gap = 12 }, {
-      videoGrid(),
-    }),
-    ui.row({ align = "center", justify = "space_between", gap = 8 }, footerChildren),
   }
+  if timingRow ~= nil then
+    table.insert(mainChildren, timingRow)
+  end
+  table.insert(mainChildren, ui.scroll({ flexGrow = 1, gap = 12 }, {
+    videoGrid(),
+  }))
+  table.insert(mainChildren, ui.row({ align = "center", justify = "space_between", gap = 8 }, footerChildren))
 
   panel.render(ui.column({ flexGrow = 1, gap = 12, align = "stretch" }, mainChildren))
 end
@@ -650,6 +793,21 @@ function onOpen(_context)
   intervalDraft = tostring(slideshowSeconds)
   intervalInputRev += 1
 
+  local minVal = noctalia.state.get("slideshowMinInterval")
+  slideshowMinSeconds = (type(minVal) == "number" and minVal >= 0) and math.floor(minVal) or 0
+  local maxVal = noctalia.state.get("slideshowMaxInterval")
+  slideshowMaxSeconds = (type(maxVal) == "number" and maxVal >= 0) and math.floor(maxVal) or 0
+  minDraft = tostring(slideshowMinSeconds)
+  maxDraft = tostring(slideshowMaxSeconds)
+  boundsInputRev += 1
+
+  local trigger = noctalia.state.get("slideshowTrigger")
+  if type(trigger) == "string" then
+    slideshowTrigger = normalizeTrigger(trigger)
+  else
+    slideshowTrigger = slideshowSeconds > 0 and "interval" or "off"
+  end
+
   local mode = noctalia.state.get("slideshowMode")
   slideshowMode = mode == "shuffle" and "shuffle" or "sequence"
 
@@ -662,19 +820,19 @@ function onClose()
   panelOpen = false
   thumbQueue = {}
   thumbQueued = {}
-  flushPendingInterval()
+  flushPendingInputs()
 end
 
 function onCloseClicked()
   panelOpen = false
   thumbQueue = {}
   thumbQueued = {}
-  flushPendingInterval()
+  flushPendingInputs()
   panel.close()
 end
 
 function onOpenSettings()
-  flushPendingInterval()
+  flushPendingInputs()
   noctalia.openSettings()
 end
 
@@ -719,6 +877,18 @@ function onSelectShuffle()
   setMode("shuffle")
 end
 
+function onSelectTriggerOff()
+  setTrigger("off")
+end
+
+function onSelectTriggerInterval()
+  setTrigger("interval")
+end
+
+function onSelectTriggerOnEnd()
+  setTrigger("on_end")
+end
+
 function onIntervalChange(value)
   intervalDraft = tostring(value or "")
   render()
@@ -735,6 +905,39 @@ end
 function onApplyInterval()
   if commitInterval(intervalDraft) then
     intervalInputRev += 1
+  end
+  render()
+end
+
+function onMinChange(value)
+  minDraft = tostring(value or "")
+  render()
+end
+
+function onMaxChange(value)
+  maxDraft = tostring(value or "")
+  render()
+end
+
+function onMinSubmit(value)
+  minDraft = tostring(value or "")
+  if commitBounds(minDraft, maxDraft) then
+    boundsInputRev += 1
+  end
+  render()
+end
+
+function onMaxSubmit(value)
+  maxDraft = tostring(value or "")
+  if commitBounds(minDraft, maxDraft) then
+    boundsInputRev += 1
+  end
+  render()
+end
+
+function onApplyBounds()
+  if commitBounds(minDraft, maxDraft) then
+    boundsInputRev += 1
   end
   render()
 end
@@ -772,6 +975,14 @@ noctalia.state.watch("paused", function(_)
   if panelOpen then render() end
 end)
 
+noctalia.state.watch("slideshowTrigger", function(value)
+  if value ~= "off" and value ~= "interval" and value ~= "on_end" then return end
+  if value ~= slideshowTrigger then
+    slideshowTrigger = value
+    if panelOpen then render() end
+  end
+end)
+
 noctalia.state.watch("slideshowInterval", function(value)
   if type(value) ~= "number" then return end
   local nextVal = math.max(0, math.floor(value))
@@ -779,6 +990,28 @@ noctalia.state.watch("slideshowInterval", function(value)
     slideshowSeconds = nextVal
     intervalDraft = tostring(nextVal)
     intervalInputRev += 1
+    if panelOpen then render() end
+  end
+end)
+
+noctalia.state.watch("slideshowMinInterval", function(value)
+  if type(value) ~= "number" then return end
+  local nextVal = math.max(0, math.floor(value))
+  if nextVal ~= slideshowMinSeconds then
+    slideshowMinSeconds = nextVal
+    minDraft = tostring(nextVal)
+    boundsInputRev += 1
+    if panelOpen then render() end
+  end
+end)
+
+noctalia.state.watch("slideshowMaxInterval", function(value)
+  if type(value) ~= "number" then return end
+  local nextVal = math.max(0, math.floor(value))
+  if nextVal ~= slideshowMaxSeconds then
+    slideshowMaxSeconds = nextVal
+    maxDraft = tostring(nextVal)
+    boundsInputRev += 1
     if panelOpen then render() end
   end
 end)
