@@ -1,0 +1,17 @@
+{
+  "settings.enabled.label": "Enabled",
+  "settings.enabled.description": "Automatically move newly opened windows that match a rule.",
+  "settings.rules.label": "Window rules",
+  "settings.rules.description": "Map each app ID or window class to a target workspace index or name (for example: firefox -> 2).",
+  "settings.default_workspace.label": "Default workspace",
+  "settings.default_workspace.description": "Optional fallback workspace index or name for newly opened windows that do not match any rule. Leave empty to only move matched windows.",
+  "settings.match_mode.label": "Match mode",
+  "settings.match_mode.description": "How rule keys are matched against a window's app ID or class.",
+  "settings.match_mode.contains": "Contains (case-insensitive)",
+  "settings.match_mode.exact": "Exact match (case-insensitive)",
+  "settings.match_mode.pattern": "Luau pattern",
+  "settings.follow_focus.label": "Follow moved window",
+  "settings.follow_focus.description": "Switch focus to the target workspace when a window is moved.",
+  "settings.notify.label": "Notify on move",
+  "settings.notify.description": "Show a notification whenever a window is moved automatically."
+}

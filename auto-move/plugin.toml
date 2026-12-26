@@ -1,0 +1,59 @@
+id = "auzne/auto-move"
+name = "Auto Move"
+version = "0.1.0"
+plugin_api = 54
+author = "auzne"
+license = "MIT"
+icon = "arrows-move"
+description = "Automatically move newly opened windows to configured workspaces."
+
+[[service]]
+id = "watcher"
+entry = "service.luau"
+
+[[setting]]
+key = "enabled"
+type = "bool"
+default = true
+label_key = "settings.enabled.label"
+description_key = "settings.enabled.description"
+
+[[setting]]
+key = "rules"
+type = "string_map"
+default = {}
+label_key = "settings.rules.label"
+description_key = "settings.rules.description"
+
+[[setting]]
+key = "default_workspace"
+type = "string"
+default = ""
+label_key = "settings.default_workspace.label"
+description_key = "settings.default_workspace.description"
+
+[[setting]]
+key = "match_mode"
+type = "select"
+default = "contains"
+label_key = "settings.match_mode.label"
+description_key = "settings.match_mode.description"
+options = [
+  { value = "contains", label_key = "settings.match_mode.contains" },
+  { value = "exact", label_key = "settings.match_mode.exact" },
+  { value = "pattern", label_key = "settings.match_mode.pattern" },
+]
+
+[[setting]]
+key = "follow_focus"
+type = "bool"
+default = false
+label_key = "settings.follow_focus.label"
+description_key = "settings.follow_focus.description"
+
+[[setting]]
+key = "notify"
+type = "bool"
+default = false
+label_key = "settings.notify.label"
+description_key = "settings.notify.description"
