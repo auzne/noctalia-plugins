@@ -7,6 +7,7 @@
   "change_interval": "Intervalo",
   "change_off": "Desligado",
   "change_on_end": "Ao Terminar",
+  "copy_path": "Copiar Caminho do Arquivo",
   "empty": "Nenhum vídeo encontrado nos diretórios configurados",
   "interval_invalid": "Inválido",
   "interval_seconds": "Intervalo (s)",
@@ -15,15 +16,20 @@
   "min_seconds": "Mín (s)",
   "min_seconds_tooltip": "Repetir vídeos curtos até atingir este tempo mínimo em segundos (0 = sem mínimo)",
   "next": "Próximo vídeo",
+  "no_active_video": "Nenhum vídeo em reprodução",
   "not_installed": "O mpvpaper não está instalado",
   "on_end_status": "Ao fim do vídeo",
+  "open_file_location": "Abrir Local do Arquivo",
+  "open_picker": "Abrir Seletor",
   "open_settings": "Configurações do Plugin",
   "order": "Ordem",
   "output": "Saída",
   "pause": "Pausar",
   "previous": "Vídeo anterior",
   "resume": "Retomar",
+  "right_click_menu": "Clique com o botão direito para opções",
   "sequence": "Sequência",
+  "set_wallpaper": "Definir como Papel de Parede",
   "settings": {
     "allowed_cpus": {
       "label": "CPUs Permitidas"
@@ -43,6 +49,10 @@
     "cpu_weight": {
       "label": "Peso da CPU"
     },
+    "expandable": {
+      "description": "Expandir o widget da barra para exibir detalhes do vídeo atual, como nome do arquivo e tempo de reprodução",
+      "label": "Expandir Widget"
+    },
     "extract_last_frame": {
       "description": "Extrair automaticamente um quadro do vídeo para usar como papel de parede estático quando a reprodução estiver parada",
       "label": "Quadro Estático de Fallback"
@@ -53,6 +63,14 @@
     "hardware_decode": {
       "description": "Usar decodificação de vídeo por GPU (mpv hwdec=auto)",
       "label": "Decodificação por Hardware"
+    },
+    "hide_when_idle": {
+      "description": "Mostrar apenas o ícone quando nenhum vídeo estiver em reprodução",
+      "label": "Recolher Quando Inativo"
+    },
+    "max_filename_length": {
+      "description": "Número máximo de caracteres do nome do arquivo antes de truncar (0 = sem limite)",
+      "label": "Tamanho Máx. do Nome"
     },
     "memory_max": {
       "label": "Memória Máxima"
@@ -71,6 +89,29 @@
       "description": "Executar o papel de parede em um escopo transitório do systemd para impor limites rigorosos de recursos",
       "label": "Executar como Serviço do systemd"
     },
+    "show_extension": {
+      "description": "Incluir a extensão do arquivo (ex.: .mp4) no nome exibido",
+      "label": "Mostrar Extensão"
+    },
+    "show_filename": {
+      "description": "Exibir o nome do vídeo atual na barra",
+      "label": "Mostrar Nome do Arquivo"
+    },
+    "show_pause_indicator": {
+      "description": "Exibir um ícone de pausa no rótulo expandido enquanto a reprodução estiver pausada",
+      "label": "Mostrar Indicador de Pausa"
+    },
+    "timestamp_format": {
+      "description": "Como o tempo de reprodução é exibido no widget expandido da barra",
+      "label": "Exibição de Tempo",
+      "options": {
+        "elapsed": "Decorrido (0:15)",
+        "elapsed_total": "Decorrido / Total (0:15 / 1:30)",
+        "none": "Oculto",
+        "remaining": "Restante (-1:15)",
+        "total": "Duração Total (1:30)"
+      }
+    },
     "video_directories": {
       "description": "Lista de pastas verificadas em busca de vídeos para papel de parede; o padrão é ~/Videos quando vazio",
       "label": "Diretórios de Vídeos"
@@ -79,6 +120,14 @@
   "show_all": "Mostrar todos",
   "shuffle": "Aleatório",
   "slideshow_off": "Desligado",
+  "status_auto_paused": "Pausado automaticamente",
+  "status_paused": "Pausado",
+  "status_playing": "Reproduzindo",
   "stop": "Parar",
-  "title": "Vídeo como Papel de Parede"
+  "title": "Vídeo como Papel de Parede",
+  "tooltip_folder": "Pasta",
+  "tooltip_status": "Status",
+  "tooltip_time": "Tempo",
+  "tooltip_video": "Vídeo",
+  "widget_idle": "Inativo"
 }

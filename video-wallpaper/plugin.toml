@@ -130,7 +130,16 @@ height = 780
 placement = "attached"
 position = "auto"
 
-# Bar tile that opens the picker.
+# Quick context menu for the bar widget (right-click).
+[[panel]]
+id = "menu"
+entry = "menu.luau"
+width = 260
+height = 310
+placement = "attached"
+position = "auto"
+
+# Bar tile that opens the picker (left-click) or quick context menu (right-click).
 [[widget]]
 id = "video-wallpaper"
 entry = "widget.luau"
@@ -140,6 +149,71 @@ entry = "widget.luau"
   type = "glyph"
   label_key = "settings.glyph.label"
   default = "movie"
+
+  [[widget.setting]]
+  key = "expandable"
+  type = "bool"
+  label_key = "settings.expandable.label"
+  description_key = "settings.expandable.description"
+  default = false
+
+  [[widget.setting]]
+  key = "show_filename"
+  type = "bool"
+  label_key = "settings.show_filename.label"
+  description_key = "settings.show_filename.description"
+  default = true
+  visible_when = { key = "expandable", values = ["true"] }
+
+  [[widget.setting]]
+  key = "show_extension"
+  type = "bool"
+  label_key = "settings.show_extension.label"
+  description_key = "settings.show_extension.description"
+  default = false
+  visible_when = { key = "expandable", values = ["true"] }
+
+  [[widget.setting]]
+  key = "max_filename_length"
+  type = "int"
+  label_key = "settings.max_filename_length.label"
+  description_key = "settings.max_filename_length.description"
+  default = 24
+  min = 0
+  max = 100
+  step = 2
+  visible_when = { key = "expandable", values = ["true"] }
+
+  [[widget.setting]]
+  key = "timestamp_format"
+  type = "select"
+  label_key = "settings.timestamp_format.label"
+  description_key = "settings.timestamp_format.description"
+  default = "elapsed_total"
+  visible_when = { key = "expandable", values = ["true"] }
+  options = [
+    { value = "none", label_key = "settings.timestamp_format.options.none" },
+    { value = "elapsed_total", label_key = "settings.timestamp_format.options.elapsed_total" },
+    { value = "elapsed", label_key = "settings.timestamp_format.options.elapsed" },
+    { value = "remaining", label_key = "settings.timestamp_format.options.remaining" },
+    { value = "total", label_key = "settings.timestamp_format.options.total" },
+  ]
+
+  [[widget.setting]]
+  key = "show_pause_indicator"
+  type = "bool"
+  label_key = "settings.show_pause_indicator.label"
+  description_key = "settings.show_pause_indicator.description"
+  default = true
+  visible_when = { key = "expandable", values = ["true"] }
+
+  [[widget.setting]]
+  key = "hide_when_idle"
+  type = "bool"
+  label_key = "settings.hide_when_idle.label"
+  description_key = "settings.hide_when_idle.description"
+  default = true
+  visible_when = { key = "expandable", values = ["true"] }
 
 # Control center shortcut that opens the picker.
 [[shortcut]]

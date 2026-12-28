@@ -102,6 +102,31 @@ local function hasActiveVideo()
   return assignments[selectedConnectorName] ~= nil or assignments["*"] ~= nil
 end
 
+local function activeVideoPathForSelection()
+  local assignments = noctalia.state.get("assignments")
+  if type(assignments) ~= "table" then return nil end
+
+  if selectedConnectorName ~= "" then
+    return assignments[selectedConnectorName] or assignments["*"]
+  end
+
+  if type(assignments["*"]) == "string" and assignments["*"] ~= "" then
+    return assignments["*"]
+  end
+  for _, output in ipairs(outputsList) do
+    local p = assignments[output.name]
+    if type(p) == "string" and p ~= "" then
+      return p
+    end
+  end
+  for _, v in pairs(assignments) do
+    if type(v) == "string" and v ~= "" then
+      return v
+    end
+  end
+  return nil
+end
+
 local function isPausedForSelection()
   local paused = noctalia.state.get("paused")
   if type(paused) ~= "table" then return false end
@@ -439,6 +464,22 @@ local function tileDisplayName(video)
   return video.name
 end
 
+local function openVideoContextMenu(path, displayName)
+  if type(path) ~= "string" or path == "" then return end
+  local headerLabel = (type(displayName) == "string" and displayName ~= "") and displayName or videosLib.baseName(path)
+  panel.openContextMenu({
+    items = {
+      { kind = "header", label = videosLib.truncateUtf8(headerLabel, 40) },
+      { id = "set", label = tr("set_wallpaper") },
+      { kind = "separator" },
+      { id = "reveal", label = tr("open_file_location") },
+      { id = "copy_path", label = tr("copy_path") },
+    },
+    onActivate = "onTileContextAction",
+    context = path,
+  })
+end
+
 local function videoTile(video)
   local frameWidth, frameHeight = tileSize()
   local path = video.path
@@ -446,6 +487,9 @@ local function videoTile(video)
   local thumb = thumbPaths[path]
   local onClick = function()
     applyVideo(path)
+  end
+  local onRightClick = function()
+    openVideoContextMenu(path, video.name)
   end
 
   local preview
@@ -474,15 +518,20 @@ local function videoTile(video)
     })
   end
 
+  local displayLabel = videosLib.truncateUtf8(tileDisplayName(video), 26)
   return ui.column({ gap = 4, key = video.path, flexGrow = 1, align = "center" }, {
     preview,
-    ui.label({
-      text = tileDisplayName(video),
+    ui.button({
+      key = "tile_btn_" .. path,
+      width = frameWidth,
+      height = 26,
+      text = displayLabel,
       fontSize = 11,
-      color = selected and "primary" or "on_surface_variant",
-      maxLines = 1,
-      maxWidth = frameWidth,
-      textAlign = "center",
+      variant = selected and "secondary" or "ghost",
+      selected = selected,
+      tooltip = path .. "\n" .. tr("right_click_menu"),
+      onClick = onClick,
+      onRightClick = onRightClick,
     }),
   })
 end
@@ -546,6 +595,7 @@ render = function()
   local pauseBtnText = paused and tr("resume") or tr("pause")
   local pauseBtnGlyph = paused and "player-play" or "player-pause"
   local hasVideo = hasActiveVideo()
+  local activePath = activeVideoPathForSelection()
   local wildcardOnly = isWildcardOnly()
   local pauseEnabled = hasVideo and not wildcardOnly
   local stopEnabled = hasVideo and not wildcardOnly
@@ -629,6 +679,18 @@ render = function()
       variant = "outline",
       onClick = "onStop",
       enabled = stopEnabled,
+    }),
+    ui.button({
+      glyph = "folder-open",
+      variant = "outline",
+      tooltip = activePath and (tr("open_file_location") .. "\n" .. activePath) or tr("open_file_location"),
+      onClick = "onRevealActive",
+      onRightClick = function()
+        if activePath then
+          openVideoContextMenu(activePath, videosLib.baseName(activePath))
+        end
+      end,
+      enabled = activePath ~= nil,
     }),
   })
 
@@ -867,6 +929,24 @@ end
 
 function onNextVideo()
   stepSelected("next")
+end
+
+function onRevealActive()
+  local activePath = activeVideoPathForSelection()
+  if activePath then
+    videosLib.revealInFileManager(activePath)
+  end
+end
+
+function onTileContextAction(actionId, path)
+  if type(path) ~= "string" or path == "" then return end
+  if actionId == "set" then
+    applyVideo(path)
+  elseif actionId == "reveal" then
+    videosLib.revealInFileManager(path)
+  elseif actionId == "copy_path" then
+    videosLib.copyToClipboard(path)
+  end
 end
 
 function onSelectSequence()

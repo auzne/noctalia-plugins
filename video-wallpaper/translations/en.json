@@ -7,6 +7,7 @@
   "change_interval": "Interval",
   "change_off": "Off",
   "change_on_end": "On End",
+  "copy_path": "Copy File Path",
   "empty": "No videos found in the configured directories",
   "interval_invalid": "Invalid",
   "interval_seconds": "Interval (s)",
@@ -15,15 +16,20 @@
   "min_seconds": "Min (s)",
   "min_seconds_tooltip": "Loop short videos until at least this many seconds (0 = no minimum)",
   "next": "Next video",
+  "no_active_video": "No video playing",
   "not_installed": "mpvpaper is not installed",
   "on_end_status": "On video end",
+  "open_file_location": "Open File Location",
+  "open_picker": "Open Picker",
   "open_settings": "Plugin Settings",
   "order": "Order",
   "output": "Output",
   "pause": "Pause",
   "previous": "Previous video",
   "resume": "Resume",
+  "right_click_menu": "Right-click for options",
   "sequence": "Sequence",
+  "set_wallpaper": "Set as Wallpaper",
   "settings": {
     "allowed_cpus": {
       "label": "Allowed CPUs"
@@ -43,6 +49,10 @@
     "cpu_weight": {
       "label": "CPU Weight"
     },
+    "expandable": {
+      "description": "Expand the bar widget to display current video details such as filename and playback timestamp",
+      "label": "Expand Widget"
+    },
     "extract_last_frame": {
       "description": "Automatically extract a frame from the video to use as the static wallpaper when playback is stopped",
       "label": "Static Fallback Frame"
@@ -53,6 +63,14 @@
     "hardware_decode": {
       "description": "Use GPU video decoding (mpv hwdec=auto)",
       "label": "Hardware Decoding"
+    },
+    "hide_when_idle": {
+      "description": "Show only the icon when no video wallpaper is playing",
+      "label": "Collapse When Idle"
+    },
+    "max_filename_length": {
+      "description": "Maximum characters shown for the filename before truncating (0 = unlimited)",
+      "label": "Max Filename Length"
     },
     "memory_max": {
       "label": "Max Memory"
@@ -71,6 +89,29 @@
       "description": "Run the wallpaper in a systemd transient scope to enforce strict resource limits",
       "label": "Run as systemd Service"
     },
+    "show_extension": {
+      "description": "Include the file extension (e.g. .mp4) in the displayed filename",
+      "label": "Show File Extension"
+    },
+    "show_filename": {
+      "description": "Display the currently playing video's filename on the bar",
+      "label": "Show Filename"
+    },
+    "show_pause_indicator": {
+      "description": "Prefix the expanded label with a pause icon while playback is paused",
+      "label": "Show Pause Indicator"
+    },
+    "timestamp_format": {
+      "description": "How playback time is shown on the expanded bar widget",
+      "label": "Timestamp Display",
+      "options": {
+        "elapsed": "Elapsed (0:15)",
+        "elapsed_total": "Elapsed / Total (0:15 / 1:30)",
+        "none": "Hidden",
+        "remaining": "Remaining (-1:15)",
+        "total": "Total Duration (1:30)"
+      }
+    },
     "video_directories": {
       "description": "List of folders scanned for wallpaper videos; defaults to ~/Videos when empty",
       "label": "Video Directories"
@@ -79,6 +120,14 @@
   "show_all": "Show all",
   "shuffle": "Shuffle",
   "slideshow_off": "Off",
+  "status_auto_paused": "Auto-paused",
+  "status_paused": "Paused",
+  "status_playing": "Playing",
   "stop": "Stop",
-  "title": "Video Wallpaper"
+  "title": "Video Wallpaper",
+  "tooltip_folder": "Folder",
+  "tooltip_status": "Status",
+  "tooltip_time": "Time",
+  "tooltip_video": "Video",
+  "widget_idle": "Idle"
 }

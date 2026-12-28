@@ -84,6 +84,7 @@ local reconcileAutoPause
 local isEffectivelyPaused
 local probePlaybackState
 local stepConnector
+local publishPlaybackInfo
 
 local PY_IPC_PROBE_SCRIPT = [=[
 import json, socket, sys
@@ -95,12 +96,13 @@ reqs = [
     {"command": ["get_property", "path"], "request_id": 1},
     {"command": ["get_property", "duration"], "request_id": 2},
     {"command": ["get_property", "time-pos"], "request_id": 3},
+    {"command": ["get_property", "pause"], "request_id": 4},
 ]
 for req in reqs:
     s.sendall((json.dumps(req) + "\n").encode("utf-8"))
 results = {}
 buf = b""
-while len(results) < 3:
+while len(results) < 4:
     chunk = s.recv(4096)
     if not chunk:
         break
@@ -113,7 +115,7 @@ while len(results) < 3:
             continue
         if isinstance(msg, dict):
             rid = msg.get("request_id")
-            if rid in (1, 2, 3):
+            if rid in (1, 2, 3, 4):
                 results[rid] = msg
 s.close()
 out = {}
@@ -123,6 +125,8 @@ if results.get(2, {}).get("error") == "success":
     out["duration"] = results[2].get("data")
 if results.get(3, {}).get("error") == "success":
     out["time_pos"] = results[3].get("data")
+if results.get(4, {}).get("error") == "success":
+    out["pause"] = results[4].get("data")
 print(json.dumps(out))
 ]=]
 
@@ -347,11 +351,43 @@ local function publishPlaybackState()
   noctalia.state.set("slideshowMode", slideshowMode)
 end
 
+publishPlaybackInfo = function()
+  local info = {}
+  for connector, path in pairs(assignments) do
+    if type(path) == "string" and path ~= "" then
+      local st = connectorState[connector]
+      local dur = nil
+      if st and st.durationPath == path and type(st.durationSec) == "number" and st.durationSec > 0 then
+        dur = st.durationSec
+      elseif type(durationCache[path]) == "number" and durationCache[path] > 0 then
+        dur = durationCache[path]
+      end
+      local anchorMs = st and st.playbackAnchorMs or (st and st.lastSwitchMs or nil)
+      local effPaused = isEffectivelyPaused(connector) or (st and st.mpvPaused == true)
+      local pAt = pausedAtMs[connector]
+      if pAt == nil and st and st.mpvPaused == true then
+        pAt = st.mpvPausedAtMs
+      end
+      info[connector] = {
+        path = path,
+        duration = dur,
+        anchorMs = anchorMs,
+        paused = effPaused,
+        manualPaused = isPaused[connector] == true,
+        autoPaused = autoPaused[connector] == true,
+        pausedAtMs = pAt,
+      }
+    end
+  end
+  noctalia.state.set("playbackInfo", info)
+end
+
 local function publish()
   noctalia.state.set("assignments", assignments)
   noctalia.state.set("available", available)
   noctalia.state.set("paused", isPaused)
   publishPlaybackState()
+  publishPlaybackInfo()
 end
 
 -- ==============================================================================
@@ -361,11 +397,16 @@ end
 local function ensureConnectorState(connector, currentPath)
   local st = connectorState[connector]
   if not st then
+    local now = noctalia.nowMs()
     st = {
       history = {},
       historyPos = 0,
       shuffleBag = {},
-      lastSwitchMs = noctalia.nowMs(),
+      lastSwitchMs = now,
+      playbackAnchorMs = now,
+      lastResyncMs = 0,
+      mpvPaused = false,
+      mpvPausedAtMs = nil,
     }
     connectorState[connector] = st
   end
@@ -538,7 +579,12 @@ end
 
 local function markConnectorTrackLoaded(connector, path)
   local st = ensureConnectorState(connector, path)
-  st.lastSwitchMs = noctalia.nowMs()
+  local now = noctalia.nowMs()
+  st.lastSwitchMs = now
+  st.playbackAnchorMs = now
+  st.lastResyncMs = 0
+  st.mpvPaused = false
+  st.mpvPausedAtMs = nil
   st.syncedPath = nil
   st.probeAttempts = 0
   st.probeInFlight = false
@@ -550,6 +596,7 @@ local function markConnectorTrackLoaded(connector, path)
     st.durationPath = nil
   end
   cancelEndTimer(connector)
+  publishPlaybackInfo()
 end
 
 -- ==============================================================================
@@ -686,22 +733,26 @@ local function probeDurationWithFfprobe(connector, path)
         st.durationSec = dur
         st.durationPath = path
         st.syncedPath = path
+        publishPlaybackInfo()
       end
     end
   end, 3000)
 end
 
--- Queries the currently playing video's path, duration, and playback position
--- from mpv's JSON IPC socket so "on_end" mode tracks exact video length and
--- anchors elapsed time to mpv's real playback clock.
-probePlaybackState = function(connector)
-  if slideshowTrigger ~= "on_end" then return end
+-- Queries the currently playing video's path, duration, playback position, and
+-- pause state from mpv's JSON IPC socket so "on_end" mode and the expandable
+-- bar widget track exact video length and live playback position.
+probePlaybackState = function(connector, forceResync)
   local path = assignments[connector]
   if type(path) ~= "string" or path == "" then return end
 
   local st = ensureConnectorState(connector, path)
   if st.probeInFlight then return end
-  if st.syncedPath == path and st.durationPath == path and type(st.durationSec) == "number" and st.durationSec > 0 then
+  if not forceResync
+    and st.syncedPath == path
+    and st.durationPath == path
+    and type(st.durationSec) == "number"
+    and st.durationSec > 0 then
     return
   end
 
@@ -710,7 +761,9 @@ probePlaybackState = function(connector)
 
   if python3Available and noctalia.fileExists(sock) then
     st.probeInFlight = true
-    st.probeAttempts = (st.probeAttempts or 0) + 1
+    if not forceResync then
+      st.probeAttempts = (st.probeAttempts or 0) + 1
+    end
     noctalia.runAsync({ "python3", "-c", PY_IPC_PROBE_SCRIPT, sock }, function(result)
       if connectorState[connector] ~= st then return end
       st.probeInFlight = false
@@ -721,28 +774,48 @@ probePlaybackState = function(connector)
         if type(decoded) == "table" and decoded.path == path then
           local dur = tonumber(decoded.duration)
           local pos = tonumber(decoded.time_pos)
+          local now = noctalia.nowMs()
+          local hadInitialSync = (st.syncedPath == path)
+          st.lastResyncMs = now
+
+          local mpvPaused = decoded.pause == true
+          st.mpvPaused = mpvPaused
+          if mpvPaused and not isEffectivelyPaused(connector) then
+            st.mpvPausedAtMs = now
+          else
+            st.mpvPausedAtMs = nil
+          end
+
           if dur ~= nil and dur > 0 then
             durationCache[path] = dur
             st.durationSec = dur
             st.durationPath = path
             st.syncedPath = path
 
-            -- Anchor elapsed time to mpv's real time-pos on the first sync
-            -- (skip if paused, already past first loop, or already past max).
-            if not isEffectivelyPaused(connector) and pos ~= nil and pos >= 0 and pos < dur then
-              local now = noctalia.nowMs()
-              local currentElapsedSec = (now - st.lastSwitchMs) / 1000
-              if currentElapsedSec < dur and (slideshowMaxIntervalSeconds == 0 or pos < slideshowMaxIntervalSeconds) then
-                st.lastSwitchMs = now - math.floor(pos * 1000)
+            if pos ~= nil and pos >= 0 then
+              st.playbackAnchorMs = now - math.floor(pos * 1000)
+              if mpvPaused and not isEffectivelyPaused(connector) then
+                st.mpvPausedAtMs = now
+              end
+
+              -- Anchor on_end elapsed time to mpv's real time-pos on the first sync
+              -- (skip if paused, already past first loop, or already past max).
+              if not hadInitialSync and not isEffectivelyPaused(connector) and pos < dur then
+                local currentElapsedSec = (now - st.lastSwitchMs) / 1000
+                if currentElapsedSec < dur and (slideshowMaxIntervalSeconds == 0 or pos < slideshowMaxIntervalSeconds) then
+                  st.lastSwitchMs = now - math.floor(pos * 1000)
+                end
               end
             end
+
+            publishPlaybackInfo()
             return
           end
         end
       end
 
       -- Fallback to ffprobe if mpv IPC did not return duration after initial retries.
-      if (st.probeAttempts or 0) >= 3 and durationCache[path] == nil then
+      if not forceResync and (st.probeAttempts or 0) >= 3 and durationCache[path] == nil then
         probeDurationWithFfprobe(connector, path)
       end
     end, 2500)
@@ -753,6 +826,7 @@ probePlaybackState = function(connector)
     st.durationSec = durationCache[path]
     st.durationPath = path
     st.syncedPath = path
+    publishPlaybackInfo()
     return
   end
 
@@ -928,13 +1002,20 @@ local function updatePauseClock(connector)
     cancelEndTimer(connector)
     if pausedAtMs[connector] == nil then
       pausedAtMs[connector] = noctalia.nowMs()
+      publishPlaybackInfo()
     end
   elseif pausedAtMs[connector] ~= nil then
+    local now = noctalia.nowMs()
+    local delta = now - pausedAtMs[connector]
     local st = connectorState[connector]
     if st then
-      st.lastSwitchMs += (noctalia.nowMs() - pausedAtMs[connector])
+      st.lastSwitchMs += delta
+      st.playbackAnchorMs = (st.playbackAnchorMs or st.lastSwitchMs) + delta
+      st.mpvPaused = false
+      st.mpvPausedAtMs = nil
     end
     pausedAtMs[connector] = nil
+    publishPlaybackInfo()
   end
 end
 
@@ -1053,8 +1134,8 @@ local function startMpvpaper(connector, path)
     noctalia.runAsync("sleep 0.8", function()
       forEachOutput(connector, function(name) noctalia.setWallpaperEnabled(name, false) end)
       syncAutoPauseFor(connector)
-      if assignments[connector] == path and slideshowTrigger == "on_end" then
-        probePlaybackState(connector)
+      if assignments[connector] == path then
+        probePlaybackState(connector, false)
       end
     end)
   end)
@@ -1073,12 +1154,10 @@ local function switchVideoInPlace(connector, path)
     if ok then
       markConnectorTrackLoaded(connector, path)
       updateStaticWallpaper(connector, path)
-      if slideshowTrigger == "on_end" then
-        noctalia.runAsync("sleep 0.35", function()
-          if switchSeq[connector] ~= seq or assignments[connector] ~= path then return end
-          probePlaybackState(connector)
-        end)
-      end
+      noctalia.runAsync("sleep 0.35", function()
+        if switchSeq[connector] ~= seq or assignments[connector] ~= path then return end
+        probePlaybackState(connector, false)
+      end)
     else
       startMpvpaper(connector, path)
     end
@@ -1860,7 +1939,8 @@ local function applyAll()
 end
 
 -- Drives the slideshow timer (fixed interval or video-end with min/max bounds)
--- for every active, unpaused output and retries pending auto-pause IPC updates.
+-- for every active, unpaused output, probes playback duration/position, and
+-- retries pending auto-pause IPC updates.
 function update()
   if not available then return end
 
@@ -1870,9 +1950,28 @@ function update()
     end
   end
 
+  local now = noctalia.nowMs()
+  local widgetBeat = tonumber(noctalia.state.get("widgetNeedsPlaybackAt")) or 0
+  local widgetNeedsPlayback = (now - widgetBeat) < 45000
+
+  for connector, path in pairs(assignments) do
+    local st = ensureConnectorState(connector, path)
+    if st.durationPath ~= path and durationCache[path] ~= nil then
+      st.durationSec = durationCache[path]
+      st.durationPath = path
+      publishPlaybackInfo()
+    end
+    if not isPaused[connector] and not st.probeInFlight then
+      if st.syncedPath ~= path and (st.probeAttempts or 0) < 6 then
+        probePlaybackState(connector, false)
+      elseif widgetNeedsPlayback and (now - (st.lastResyncMs or 0)) >= 30000 then
+        probePlaybackState(connector, true)
+      end
+    end
+  end
+
   if slideshowTrigger == "off" then return end
 
-  local now = noctalia.nowMs()
   local due = {}
 
   if slideshowTrigger == "interval" then
@@ -1890,14 +1989,6 @@ function update()
     for connector, path in pairs(assignments) do
       if not isEffectivelyPaused(connector) then
         local st = ensureConnectorState(connector, path)
-        if st.durationPath ~= path and durationCache[path] ~= nil then
-          st.durationSec = durationCache[path]
-          st.durationPath = path
-        end
-        if st.syncedPath ~= path and not st.probeInFlight and (st.probeAttempts or 0) < 6 then
-          probePlaybackState(connector)
-        end
-
         local duration = st.durationPath == path and st.durationSec or nil
         local targetSec = computeOnEndTargetSeconds(
           duration,

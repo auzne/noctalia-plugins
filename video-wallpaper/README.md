@@ -12,13 +12,15 @@ Fork of the official Noctalia [`mpvpaper`](https://github.com/noctalia-dev/offic
 - **Pre-scaled thumbnail cache**: Generates and caches lightweight `428×240` JPEG thumbnails in `~/.cache/noctalia/video-wallpaper/thumbs` (pre-warmed in the background by the service) so opening the picker is instant without re-decoding full-resolution frames.
 - **Workspace-aware auto-pause**: Checks only the currently active workspace per output on Niri and Hyprland (via `noctalia.compositor.subscribe`) so maximized or fullscreen windows on background workspaces do not pause playback elsewhere; falls back to `mpvpaper --auto-pause` on other compositors.
 - **Multiple video directories**: Configure a list of folders in plugin settings (`video_directories`) instead of a single folder.
+- **Context menus & Open File Location**: Right-click any video title in the picker (or right-click the bar widget) to open a context menu with **Open File Location** (reveals the file in your file manager), **Copy File Path**, and quick playback controls.
+- **Expandable bar widget**: Optionally expand the bar widget to display the current video's filename, live playback timestamp/total (elapsed/total, elapsed, remaining, or total duration), and pause indicator, plus a rich status tooltip.
 
 ## Plugin
 
 | Field | Value |
 | --- | --- |
 | ID | `auzne/video-wallpaper` |
-| Entries | Service: `service`; Panel: `picker`; Bar widget: `video-wallpaper`; Shortcut: `shortcut` |
+| Entries | Service: `service`; Panels: `picker`, `menu`; Bar widget: `video-wallpaper`; Shortcut: `shortcut` |
 
 ## Requirements
 
@@ -85,6 +87,13 @@ Replace `[connector]` with your display name (e.g. `DP-1`), or omit it to target
 | `cpu_weight` | `int` | `0` | Systemd `CPUWeight=` priority (requires `run_as_systemd`). |
 | `nice` | `int` | `0` | Process `nice` priority level (requires `run_as_systemd`). |
 | `glyph` | `glyph` | `"movie"` | Bar widget icon. |
+| `expandable` | `bool` | `false` | Expands the bar widget to show current video info alongside the icon. |
+| `show_filename` | `bool` | `true` | Shows the playing video's filename when expanded. |
+| `show_extension` | `bool` | `false` | Includes the file extension in the displayed filename. |
+| `max_filename_length` | `int` | `24` | Maximum characters for the filename before truncating with `…` (`0` = unlimited). |
+| `timestamp_format` | `select` | `"elapsed_total"` | Playback timestamp format (`none`, `elapsed_total`, `elapsed`, `remaining`, `total`). |
+| `show_pause_indicator` | `bool` | `true` | Prefixes the expanded label with a pause indicator while paused. |
+| `hide_when_idle` | `bool` | `true` | Collapses back to icon-only when no video is playing. |
 
 ## Validation
 
